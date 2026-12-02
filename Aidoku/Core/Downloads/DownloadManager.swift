@@ -351,7 +351,8 @@ extension DownloadManager {
 
 extension DownloadManager {
     func isQueuePaused() async -> Bool {
-        !(await queue.isRunning())
+        guard await queue.hasQueuedDownloads() else { return false }
+        return !(await queue.isRunning())
     }
 
     func getDownloadQueue() async -> [String: [Download]] {
@@ -370,8 +371,8 @@ extension DownloadManager {
         invalidateDownloadedMangaCache()
     }
 
-    func startQueuedDownloads() async {
-        await queue.start()
+    func startQueuedDownloadsIfNeeded() async {
+        await queue.startIfNeeded()
     }
 
     func runQueuedDownloads(for task: ProgressReporting?) async -> Bool {

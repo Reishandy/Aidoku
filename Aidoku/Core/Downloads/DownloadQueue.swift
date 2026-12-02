@@ -29,6 +29,7 @@ actor DownloadQueue {
     private var progressBlocks: [ChapterIdentifier: (Int, Int) -> Void] = [:]
 
     private var paused = false
+    private var pausedByExpiration = false
     private var totalDownloads: Int = 0
     private var completedDownloads: Int = 0
     private var chapterProgressUnits: [ChapterIdentifier: Int64] = [:]
@@ -56,6 +57,7 @@ actor DownloadQueue {
 
     func start() async {
         paused = false
+        pausedByExpiration = false
 
         guard !queue.isEmpty else { return }
 
@@ -72,8 +74,8 @@ actor DownloadQueue {
                 return
             }
 
-            let isForeground = await MainActor.run { UIApplication.shared.applicationState == .active }
-            if isForeground {
+            let appState = await MainActor.run { UIApplication.shared.applicationState }
+            if appState == .active {
                 register()
                 isSubmittingBgTask = true
 
@@ -82,6 +84,7 @@ actor DownloadQueue {
                     title: NSLocalizedString("DOWNLOADING"),
                     subtitle: NSLocalizedString("PROCESSING_QUEUE")
                 )
+                request.strategy = .fail
                 BGTaskScheduler.logger.info("Submitting BGContinuedProcessingTaskRequest id=\(Self.taskIdentifier, privacy: .public)")
                 do {
                     try await BGTaskScheduler.shared.submit(request: request)
@@ -92,7 +95,7 @@ actor DownloadQueue {
                     BGTaskScheduler.logSubmissionError(error, identifier: Self.taskIdentifier, context: "Download BGContinuedProcessingTask submit")
                     LogManager.logger.error("Failed to start background downloading: \(error)")
                 }
-            } else {
+            } else if appState == .background {
                 BGTaskScheduler.logger.info("Deferring queued downloads while app is backgrounded without an active BGTask")
                 return
             }
@@ -103,30 +106,40 @@ actor DownloadQueue {
     }
 
     private func initAndResumeTasks() async {
+        guard !queue.isEmpty else { return }
+
+        var startedAny = false
         for (sourceKey, downloads) in queue {
             if tasks[sourceKey] == nil {
                 let task = DownloadTask(id: sourceKey, cache: cache, downloads: downloads)
                 await task.setDelegate(delegate: self)
                 tasks[sourceKey] = task
             }
-            await tasks[sourceKey]?.resume()
+            if let task = tasks[sourceKey], !(await task.running) {
+                await task.resume()
+                startedAny = true
+            }
+        }
+        if startedAny {
+            NotificationCenter.default.post(name: .downloadsResumed, object: nil)
         }
     }
 
     func resume() async {
-        paused = false
+        await start()
+    }
 
-        if #available(iOS 26.0, *), AppSettings.downloads.background.get() {
-            if bgTask == nil {
-                await start()
-                return
-            }
+    func startIfNeeded() async {
+        guard !paused || pausedByExpiration, !queue.isEmpty else { return }
+        if AppSettings.downloads.downloadOnlyOnWifi.get(), Reachability.getConnectionType() != .wifi {
+            return
         }
-
-        await withTaskGroup(of: Void.self) { group in
-            for task in tasks.values {
-                group.addTask { await task.resume() }
-            }
+        if bgTask == nil && !isSubmittingBgTask && !isRunningExternalBgTask {
+            await start()
+        } else if !(await isRunning()) && !isSubmittingBgTask {
+            paused = false
+            pausedByExpiration = false
+            await initAndResumeTasks()
         }
     }
 
@@ -136,6 +149,7 @@ actor DownloadQueue {
 
     private func pause(finishReason: BackgroundTaskFinishReason) async {
         paused = true
+        pausedByExpiration = finishReason == .expired
 
         if #available(iOS 26.0, *) {
             if let task = bgTask as? BGContinuedProcessingTask {
@@ -179,6 +193,7 @@ actor DownloadQueue {
         defer { isRunningExternalBgTask = false }
 
         paused = false
+        pausedByExpiration = false
         setBackgroundTask(task)
         await initAndResumeTasks()
 
@@ -211,8 +226,8 @@ actor DownloadQueue {
                 queue[manga.sourceKey] = [download]
             } else {
                 queue[manga.sourceKey]?.append(download)
-                await tasks[manga.sourceKey]?.add(download: download)
             }
+            await tasks[manga.sourceKey]?.add(download: download)
         }
         totalDownloads += downloads.count
         updateBackgroundTaskProgress()
@@ -320,6 +335,9 @@ actor DownloadQueue {
     }
 
     func isRunning() async -> Bool {
+        if isSubmittingBgTask && !paused && !queue.isEmpty {
+            return true
+        }
         for task in tasks where await task.value.running {
             return true
         }
@@ -396,6 +414,20 @@ extension DownloadQueue {
         }
     }
 
+    private func runBackgroundTask(_ task: ProgressReporting) async -> BackgroundTaskFinishReason {
+        setBackgroundTask(task)
+        guard !paused, !queue.isEmpty else {
+            setBackgroundTask(nil)
+            return paused ? .paused : .completed
+        }
+
+        await initAndResumeTasks()
+
+        let reason = await waitForDownloadsToFinish()
+        setBackgroundTask(nil)
+        return reason
+    }
+
     nonisolated func register() {
 #if !targetEnvironment(simulator)
         if #available(iOS 26.0, *) {
@@ -428,11 +460,7 @@ extension DownloadQueue {
                 }
 
                 Task { @Sendable in
-                    await self.setBackgroundTask(task)
-                    await self.initAndResumeTasks()
-
-                    let finishReason = await self.waitForDownloadsToFinish()
-                    await self.setBackgroundTask(nil)
+                    let finishReason = await self.runBackgroundTask(task)
 
                     let reason = switch finishReason {
                         case .completed: "completed"
@@ -453,17 +481,26 @@ extension DownloadQueue {
 // MARK: - Task Delegate
 extension DownloadQueue: DownloadTaskDelegate {
     func taskCancelled(task: DownloadTask) async {
-        await taskFinished(task: task)
+        tasks.removeValue(forKey: task.id)
+        queue.removeValue(forKey: task.id)
+        saveQueueState()
+        if queue.isEmpty {
+            finishBackgroundTaskWait(.completed)
+        }
     }
 
     func taskPaused(task _: DownloadTask) async {}
 
     func taskFinished(task: DownloadTask) async {
         tasks.removeValue(forKey: task.id)
-        queue.removeValue(forKey: task.id)
+        if queue[task.id]?.isEmpty ?? true {
+            queue.removeValue(forKey: task.id)
+        }
         saveQueueState()
         if queue.isEmpty {
             finishBackgroundTaskWait(.completed)
+        } else if !paused, queue[task.id] != nil {
+            await initAndResumeTasks()
         }
     }
 

@@ -71,6 +71,11 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         Task {
             await YearInReviewManager.shared.generateIfAvailable()
         }
+
+        Task {
+            await SourceManager.shared.waitForSourcesLoad()
+            await DownloadManager.shared.startQueuedDownloadsIfNeeded()
+        }
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {

@@ -408,6 +408,10 @@ extension MangaManager {
                 reason: completed ? "completed" : "cancelled_or_expired"
             )
             if completed {
+                let isForeground = await MainActor.run { UIApplication.shared.applicationState != .background }
+                if isForeground {
+                    await DownloadManager.shared.startQueuedDownloadsIfNeeded()
+                }
                 await self.scheduleLibraryRefresh()
             }
         }
@@ -508,6 +512,7 @@ extension MangaManager {
                     title: NSLocalizedString("REFRESHING_LIBRARY"),
                     subtitle: NSLocalizedString("PROCESSING_ENTRIES")
                 )
+                request.strategy = .fail
                 BGTaskScheduler.logger.info(
                     "Submitting BGContinuedProcessingTaskRequest id=\(Self.continuedTaskIdentifier, privacy: .public)"
                 )
@@ -574,12 +579,14 @@ extension MangaManager {
         let cancellationFlag = BackgroundCancellationFlag()
         libraryRefreshCancellation = cancellationFlag
         AppSettings.flags.libraryRefreshInProgress.set(true)
+        let deferAutoDownloadStart = bgTask is BGProcessingTask
 
         let task = Task<LibraryRefreshOutcome, Never> {
             await doLibraryRefresh(
                 category: category,
                 skipReachabilityCheck: skipReachabilityCheck,
                 forceAll: forceAll,
+                deferAutoDownloadStart: deferAutoDownloadStart,
                 cancellationFlag: cancellationFlag,
                 refreshStarted: {
                     await tabController?.showLibraryRefreshView()
@@ -617,10 +624,12 @@ extension MangaManager {
         NotificationCenter.default.post(name: .updateLibrary, object: nil)
 
         if outcome.queuedAutoDownloads {
-            let isForeground = await MainActor.run { UIApplication.shared.applicationState == .active }
-            if isForeground {
+            let appState = await MainActor.run { UIApplication.shared.applicationState }
+            if appState != .background {
                 activeBackgroundProgressTask = nil
-                await DownloadManager.shared.startQueuedDownloads()
+                if bgTask == nil {
+                    await DownloadManager.shared.startQueuedDownloadsIfNeeded()
+                }
             } else if let bgTask {
                 BGTaskScheduler.logger.info(
                     "Running queued auto-downloads inside active refresh BGTask id=\(bgTask.identifier, privacy: .public)"
@@ -631,7 +640,7 @@ extension MangaManager {
                     return false
                 }
             } else {
-                BGTaskScheduler.logger.info("Auto-downloads queued in background; will start on next foreground launch")
+                BGTaskScheduler.logger.info("Auto-downloads queued in background; will start on next foreground activation")
                 activeBackgroundProgressTask = nil
             }
         } else {
@@ -737,6 +746,7 @@ extension MangaManager {
         category: String?,
         skipReachabilityCheck: Bool,
         forceAll: Bool,
+        deferAutoDownloadStart: Bool,
         cancellationFlag: BackgroundCancellationFlag,
         refreshStarted: (() async -> Void)? = nil
     ) async -> LibraryRefreshOutcome {
@@ -859,7 +869,7 @@ extension MangaManager {
                     manga: downloadManga,
                     newChapters: updateResult.newChapters,
                     allExistingChaptersRead: updateResult.allExistingChaptersRead,
-                    autoStart: false
+                    autoStart: !deferAutoDownloadStart
                 )
                 queuedAutoDownloads = queuedAutoDownloads || didQueue
             }
