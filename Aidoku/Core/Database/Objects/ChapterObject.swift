@@ -20,20 +20,52 @@ public class ChapterObject: NSManagedObject {
         mangaId: MangaIdentifier,
         sourceOrder: Int? = nil
     ) {
-        self.sourceId = mangaId.sourceKey
-        self.mangaId = mangaId.mangaKey
-        id = chapter.key
-        title = chapter.title
-        scanlator = chapter.scanlators.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }
-        url = chapter.url?.absoluteString
-        lang = chapter.language ?? ""
-        self.chapter = chapter.chapterNumber != nil ? NSNumber(value: chapter.chapterNumber ?? -1) : nil
-        volume = chapter.volumeNumber != nil ? NSNumber(value: chapter.volumeNumber ?? -1) : nil
-        dateUploaded = chapter.dateUploaded
-        thumbnail = chapter.thumbnail
-        locked = chapter.locked
+        if sourceId != mangaId.sourceKey {
+            sourceId = mangaId.sourceKey
+        }
+        if self.mangaId != mangaId.mangaKey {
+            self.mangaId = mangaId.mangaKey
+        }
+        if id != chapter.key {
+            id = chapter.key
+        }
+        if title != chapter.title {
+            title = chapter.title
+        }
+        let newScanlator = chapter.scanlators.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }
+        if scanlator != newScanlator {
+            scanlator = newScanlator
+        }
+        let newUrl = chapter.url?.absoluteString
+        if url != newUrl {
+            url = newUrl
+        }
+        let newLang = chapter.language ?? ""
+        if lang != newLang {
+            lang = newLang
+        }
+        let newChapter = chapter.chapterNumber != nil ? NSNumber(value: chapter.chapterNumber ?? -1) : nil
+        if self.chapter != newChapter {
+            self.chapter = newChapter
+        }
+        let newVolume = chapter.volumeNumber != nil ? NSNumber(value: chapter.volumeNumber ?? -1) : nil
+        if volume != newVolume {
+            volume = newVolume
+        }
+        if dateUploaded != chapter.dateUploaded {
+            dateUploaded = chapter.dateUploaded
+        }
+        if thumbnail != chapter.thumbnail {
+            thumbnail = chapter.thumbnail
+        }
+        if locked != chapter.locked {
+            locked = chapter.locked
+        }
         if let sourceOrder {
-            self.sourceOrder = Int16(sourceOrder)
+            let newOrder = Int16(sourceOrder)
+            if self.sourceOrder != newOrder {
+                self.sourceOrder = newOrder
+            }
         }
     }
 

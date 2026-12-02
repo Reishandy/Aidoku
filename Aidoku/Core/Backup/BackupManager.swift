@@ -5,8 +5,9 @@
 //  Created by Skitty on 2/26/22.
 //
 
-import BackgroundTasks
+@preconcurrency import BackgroundTasks
 import Foundation
+import os
 import UIKit
 
 actor BackupManager {
@@ -729,15 +730,32 @@ extension BackupManager {
 extension BackupManager {
     nonisolated func register() {
 #if !targetEnvironment(simulator)
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.backupTaskIdentifier, using: nil) { @Sendable [weak self] task in
-            guard let self, let task = task as? BGProcessingTask else { return }
+        let registered = BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: Self.backupTaskIdentifier,
+            using: nil
+        ) { @Sendable [weak self] task in
+            guard let self, let task = task as? BGProcessingTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
 
-            Task { @Sendable in
+            let completionGuard = BGTaskCompletionGuard(task: task)
+            BGTaskScheduler.logger.info("Backup BGTask launched id=\(task.identifier, privacy: .public)")
+
+            let backupTask = Task { @Sendable in
                 await self.createAutoBackup()
+                completionGuard.complete(success: true, reason: "completed")
+            }
 
-                task.setTaskCompleted(success: true)
+            task.expirationHandler = {
+                BGTaskScheduler.logger.warning("Backup BGTask expired id=\(task.identifier, privacy: .public)")
+                backupTask.cancel()
+                completionGuard.complete(success: false, reason: "expired")
             }
         }
+        BGTaskScheduler.logger.info(
+            "Registered BGProcessingTask id=\(Self.backupTaskIdentifier, privacy: .public) success=\(registered)"
+        )
 #endif
     }
 
@@ -776,7 +794,11 @@ extension BackupManager {
             Task {
                 do {
                     try await BGTaskScheduler.shared.submit(request: request)
+                    BGTaskScheduler.logger.info(
+                        "Scheduled BGProcessingTaskRequest id=\(Self.backupTaskIdentifier, privacy: .public) earliestBeginDate=\(nextUpdateTime)"
+                    )
                 } catch {
+                    BGTaskScheduler.logSubmissionError(error, identifier: Self.backupTaskIdentifier, context: "Auto backup BGProcessingTask submit")
                     LogManager.logger.error("Could not schedule automatic backup: \(error)")
                 }
             }

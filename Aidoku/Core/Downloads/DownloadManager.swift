@@ -50,6 +50,10 @@ actor DownloadManager {
         }
     }
 
+    nonisolated func register() {
+        queue.register()
+    }
+
     func loadQueueState() async {
         await queue.loadQueueState()
 
@@ -228,28 +232,30 @@ extension DownloadManager {
     }
 
     /// Automatically download newly added chapters if enabled and conditions are met.
+    @discardableResult
     func autoDownload(
         manga: AidokuRunner.Manga,
         newChapters: [AidokuRunner.Chapter],
-        allExistingChaptersRead: Bool
-    ) async {
+        allExistingChaptersRead: Bool,
+        autoStart: Bool = true
+    ) async -> Bool {
         guard
             AppSettings.downloads.autoDownload.get(),
             !manga.isLocal(),
             !newChapters.isEmpty
         else {
-            return
+            return false
         }
 
         if AppSettings.downloads.downloadOnlyOnWifi.get(), Reachability.getConnectionType() != .wifi {
-            return
+            return false
         }
 
         let conditions = AppSettings.downloads.autoDownloadConditions.get()
         if !conditions.isEmpty {
             let hasDownloads = conditions.contains("hasDownloads") && downloadsCount(for: manga.identifier) > 0
             let allRead = conditions.contains("allRead") && allExistingChaptersRead
-            guard hasDownloads || allRead else { return }
+            guard hasDownloads || allRead else { return false }
         }
 
         let queuedDownloads = await queue.queue[manga.sourceKey] ?? []
@@ -266,19 +272,21 @@ extension DownloadManager {
             }
         }
 
-        guard !chaptersToDownload.isEmpty else { return }
-        await download(manga: manga, chapters: chaptersToDownload)
+        guard !chaptersToDownload.isEmpty else { return false }
+        return await download(manga: manga, chapters: chaptersToDownload, autoStart: autoStart)
     }
 
     /// Download given chapters from a manga.
-    func download(manga: AidokuRunner.Manga, chapters: [AidokuRunner.Chapter]) async {
-        let downloads = await queue.add(chapters: chapters, manga: manga, autoStart: true)
+    @discardableResult
+    func download(manga: AidokuRunner.Manga, chapters: [AidokuRunner.Chapter], autoStart: Bool = true) async -> Bool {
+        let downloads = await queue.add(chapters: chapters, manga: manga, autoStart: autoStart)
         NotificationCenter.default.post(
             name: .downloadsQueued,
             object: downloads
         )
         // Invalidate cache since new downloads may affect the list
         invalidateDownloadedMangaCache()
+        return !downloads.isEmpty
     }
 
     /// Remove downloads for specified chapters.
@@ -355,6 +363,19 @@ extension DownloadManager {
         NotificationCenter.default.post(name: .downloadsPaused, object: nil)
         // Invalidate cache since paused state may affect display
         invalidateDownloadedMangaCache()
+    }
+
+    func pauseDownloadsForExpiration() async {
+        await queue.handleExternalBackgroundTaskExpiration()
+        invalidateDownloadedMangaCache()
+    }
+
+    func startQueuedDownloads() async {
+        await queue.start()
+    }
+
+    func runQueuedDownloads(for task: ProgressReporting?) async -> Bool {
+        await queue.runWithExternalBackgroundTask(task)
     }
 
     func resumeDownloads() async {

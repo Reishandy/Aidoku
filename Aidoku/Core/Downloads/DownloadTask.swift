@@ -35,6 +35,7 @@ actor DownloadTask: Identifiable {
     private var pages: [Page] = []
 
     private(set) var running: Bool = false
+    private var activeTask: Task<Void, Never>?
 
     private static let maxConcurrentPageTasks = 5
 
@@ -59,75 +60,95 @@ actor DownloadTask: Identifiable {
     func resume() {
         guard !running else { return }
         running = true
-        Task {
-            await next()
+        activeTask = Task {
+            await self.runLoop()
         }
     }
 
     func pause() async {
         running = false
+        let taskToCancel = activeTask
+        activeTask = nil
+        taskToCancel?.cancel()
+        await taskToCancel?.value
+
+        pages = []
+        currentPage = 0
+        failedPages = 0
+        failedPageNumbers = []
+
         for (i, download) in downloads.enumerated() where download.status == .queued || download.status == .downloading {
             downloads[i].status = .paused
+            downloads[i].progress = 0
         }
-        Task {
-            await delegate?.taskPaused(task: self)
-        }
+        await delegate?.taskPaused(task: self)
     }
 
-    func cancel(manga: MangaIdentifier? = nil, chapter: ChapterIdentifier? = nil) {
+    func cancel(manga: MangaIdentifier? = nil, chapter: ChapterIdentifier? = nil) async {
         if let chapter {
             guard let index = downloads.firstIndex(where: { $0.chapterIdentifier == chapter }) else { return }
             // cancel specific chapter download
             let wasRunning = running
-            running = false
-            downloads[index].status = .cancelled
+            let download = downloads[index]
             if index == 0 {
+                running = false
+                let taskToCancel = activeTask
+                activeTask = nil
+                taskToCancel?.cancel()
+                await taskToCancel?.value
                 pages = []
                 currentPage = 0
                 failedPages = 0
                 failedPageNumbers = []
             }
-            // remove chapter tmp download directory
-            let download = downloads[index]
-            Task {
-                cache.tmpDirectory(for: chapter).removeItem()
-                await delegate?.downloadCancelled(download: download)
-                downloads.removeAll { $0 == download }
-                if wasRunning {
-                    resume()
-                }
+            if let currentIndex = downloads.firstIndex(where: { $0 == download }) {
+                downloads[currentIndex].status = .cancelled
+                downloads.remove(at: currentIndex)
+            }
+            cache.tmpDirectory(for: chapter).removeItem()
+            await delegate?.downloadCancelled(download: download)
+            if wasRunning && index == 0 {
+                resume()
             }
         } else if let manga {
             let wasRunning = running
-            running = false
-            Task {
-                var cancelled: IndexSet = []
-                for i in downloads.indices where downloads[i].mangaIdentifier == manga {
-                    if i == 0 {
-                        pages = []
-                        currentPage = 0
-                        failedPages = 0
-                        failedPageNumbers = []
-                    }
-                    downloads[i].status = .cancelled
-                    await delegate?.downloadCancelled(download: downloads[i])
-                    cancelled.insert(i)
+            let affectsActiveChapter = downloads.first?.mangaIdentifier == manga
+            if affectsActiveChapter {
+                running = false
+                let taskToCancel = activeTask
+                activeTask = nil
+                taskToCancel?.cancel()
+                await taskToCancel?.value
+                pages = []
+                currentPage = 0
+                failedPages = 0
+                failedPageNumbers = []
+            }
+            var cancelled: IndexSet = []
+            for i in downloads.indices where downloads[i].mangaIdentifier == manga {
+                downloads[i].status = .cancelled
+                await delegate?.downloadCancelled(download: downloads[i])
+                cancelled.insert(i)
+            }
+            downloads.remove(atOffsets: cancelled)
+            cache.directory(for: manga)
+                .contentsIncludingHidden
+                .filter {
+                    $0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix)
+                        && !cache.hasFailureMarker(inTmpDirectory: $0)
                 }
-                downloads.remove(atOffsets: cancelled)
-                cache.directory(for: manga)
-                    .contentsIncludingHidden
-                    .filter {
-                        $0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix)
-                            && !cache.hasFailureMarker(inTmpDirectory: $0)
-                    }
-                    .forEach { $0.removeItem() }
-                if wasRunning {
-                    resume()
-                }
+                .forEach { $0.removeItem() }
+            if wasRunning && affectsActiveChapter {
+                resume()
             }
         } else {
             // cancel all downloads in task
             running = false
+            let taskToCancel = activeTask
+            activeTask = nil
+            taskToCancel?.cancel()
+            await taskToCancel?.value
+
             var manga: Set<MangaIdentifier> = []
             for i in downloads.indices {
                 downloads[i].status = .cancelled
@@ -135,22 +156,20 @@ actor DownloadTask: Identifiable {
             }
             downloads.removeAll()
             // remove cached tmp directories
-            Task {
-                for manga in manga {
-                    cache.directory(for: manga)
-                        .contentsIncludingHidden
-                        .filter {
-                            $0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix)
-                                && !cache.hasFailureMarker(inTmpDirectory: $0)
-                        }
-                        .forEach { $0.removeItem() }
-                }
-                pages = []
-                currentPage = 0
-                failedPages = 0
-                failedPageNumbers = []
-                await delegate?.taskCancelled(task: self)
+            for manga in manga {
+                cache.directory(for: manga)
+                    .contentsIncludingHidden
+                    .filter {
+                        $0.lastPathComponent.hasPrefix(DownloadCache.tmpDirectoryPrefix)
+                            && !cache.hasFailureMarker(inTmpDirectory: $0)
+                    }
+                    .forEach { $0.removeItem() }
             }
+            pages = []
+            currentPage = 0
+            failedPages = 0
+            failedPageNumbers = []
+            await delegate?.taskCancelled(task: self)
         }
     }
 
@@ -161,43 +180,46 @@ actor DownloadTask: Identifiable {
 }
 
 extension DownloadTask {
-    private func next() async {
-        guard running else { return }
-
-        // done with all downloads
-        if downloads.isEmpty {
-            running = false
-            await delegate?.taskFinished(task: self)
-            return
+    private func runLoop() async {
+        defer {
+            activeTask = nil
         }
 
-        // attempt to download first chapter in the queue
-        if
-            let download = downloads.first,
-            let source = await SourceManager.shared.source(for: download.chapterIdentifier.sourceKey)
-        {
-            // if chapter already downloaded, skip
-            let directory = cache.directory(for: download.chapterIdentifier)
-            guard !directory.exists && !directory.appendingPathExtension("cbz").exists else {
-                downloads.removeFirst()
-                await delegate?.downloadFinished(download: download)
-                return await next()
+        while running && !Task.isCancelled {
+            // done with all downloads
+            if downloads.isEmpty {
+                running = false
+                await delegate?.taskFinished(task: self)
+                return
             }
 
-            // download has been cancelled or failed, skip
-            if download.status != .queued && download.status != .downloading && download.status != .paused {
-                downloads.removeFirst()
-                await delegate?.downloadCancelled(download: download)
-                return await next()
-            }
+            // attempt to download first chapter in the queue
+            if
+                let download = downloads.first,
+                let source = await SourceManager.shared.source(for: download.chapterIdentifier.sourceKey)
+            {
+                guard running && !Task.isCancelled else { return }
 
-            Task {
+                // if chapter already downloaded, skip
+                let directory = cache.directory(for: download.chapterIdentifier)
+                guard !directory.exists && !directory.appendingPathExtension("cbz").exists else {
+                    downloads.removeFirst()
+                    await delegate?.downloadFinished(download: download)
+                    continue
+                }
+
+                // download has been cancelled or failed, skip
+                if download.status != .queued && download.status != .downloading && download.status != .paused {
+                    downloads.removeFirst()
+                    await delegate?.downloadCancelled(download: download)
+                    continue
+                }
+
                 await self.download(from: source)
+            } else {
+                // source not found, skip this download
+                downloads.removeFirst()
             }
-        } else {
-            // source not found, skip this download
-            downloads.removeFirst()
-            await next()
         }
     }
 
@@ -221,7 +243,7 @@ extension DownloadTask {
 
     // perform download
     private func download(from source: AidokuRunner.Source) async {
-        guard running && !downloads.isEmpty else { return }
+        guard running && !Task.isCancelled && !downloads.isEmpty else { return }
 
         let download = downloads[0]
         downloads[0].status = .downloading
@@ -242,13 +264,14 @@ extension DownloadTask {
                     language: language
                 )
             }
-            guard running && downloads.first == download else { return }
+            guard running && !Task.isCancelled && downloads.first == download else { return }
             downloads[0].total = pages.count
         }
 
         var networkPages: [NetworkPage] = []
 
         for (i, page) in pages.enumerated() {
+            guard running && !Task.isCancelled else { return }
             let pageNumber = String(format: "%03d", i + 1)
             let targetPath = tmpDirectory.appendingPathComponent(pageNumber)
 
@@ -283,6 +306,7 @@ extension DownloadTask {
                 if description == nil {
                     description = try? await source.getPageDescription(page: page.toNew())
                 }
+                guard running && !Task.isCancelled else { return }
                 if let description {
                     let data = description.data(using: .utf8)
                     try? data?.write(to: targetPath.appendingPathExtension("desc.txt"))
@@ -295,14 +319,16 @@ extension DownloadTask {
             await withTaskGroup(of: PageDownloadResult.self) { taskGroup in
                 let groupSize = max(1, min(source.config?.maximumParallelRequests ?? Self.maxConcurrentPageTasks, Self.maxConcurrentPageTasks))
                 for pageGroup in networkPages.chunked(into: groupSize) {
+                    guard running && !Task.isCancelled else { return }
                     for page in pageGroup {
                         taskGroup.addTask {
                             await self.downloadPage(page, source: source, tmpDirectory: tmpDirectory)
                         }
                     }
                     for await result in taskGroup {
-                        guard tmpDirectory.exists else {
-                            // download was cancelled, stop processing
+                        guard running && !Task.isCancelled && tmpDirectory.exists else {
+                            // download was paused or cancelled, stop processing
+                            taskGroup.cancelAll()
                             return
                         }
                         if let data = result.data, let path = result.targetPath {
@@ -322,9 +348,10 @@ extension DownloadTask {
         } else {
             // download pages from the network serially
             for page in networkPages {
+                guard running && !Task.isCancelled else { return }
                 let result = await self.downloadPage(page, source: source, tmpDirectory: tmpDirectory)
-                guard tmpDirectory.exists else {
-                    // download was cancelled, stop processing
+                guard running && !Task.isCancelled && tmpDirectory.exists else {
+                    // download was paused or cancelled, stop processing
                     return
                 }
                 if let data = result.data, let path = result.targetPath {
@@ -342,7 +369,7 @@ extension DownloadTask {
         }
 
         // handle completion of the current download
-        if networkPages.isEmpty && currentPage == pages.count {
+        if running && !Task.isCancelled && networkPages.isEmpty && currentPage == pages.count {
             await handleChapterDownloadFinish(download: download)
         }
     }
@@ -412,7 +439,9 @@ extension DownloadTask {
     private func fetchPageData(for urlRequest: URLRequest, tmpDirectory: URL) async -> (Data, URLResponse)? {
         var attempt = 0
         while true {
+            guard running && !Task.isCancelled && tmpDirectory.exists else { return nil }
             let result = try? await URLSession.shared.data(for: urlRequest)
+            guard running && !Task.isCancelled && tmpDirectory.exists else { return nil }
 
             // response was okay, bail out
             if let result, self.isSuccessResponse(result.1) {
@@ -442,29 +471,30 @@ extension DownloadTask {
             }
             LogManager.logger.warn("Image download \(reason), retrying in \(Int(delay))s via \(waitSource): \(urlRequest)")
 
-            // stop retrying if the download was cancelled
-            guard tmpDirectory.exists else { return nil }
+            // stop retrying if the download was paused or cancelled
+            guard running && !Task.isCancelled && tmpDirectory.exists else { return nil }
             do {
                 try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             } catch {
                 return nil // task cancelled during backoff
             }
-            guard tmpDirectory.exists else { return nil }
+            guard running && !Task.isCancelled && tmpDirectory.exists else { return nil }
 
             attempt += 1
         }
     }
 
     private func incrementProgress(for id: ChapterIdentifier, failedPage: Int? = nil) async {
-        guard let downloadIndex = downloads.firstIndex(where: { $0.chapterIdentifier == id }) else {
+        guard
+            running && !Task.isCancelled,
+            let downloadIndex = downloads.firstIndex(where: { $0.chapterIdentifier == id })
+        else {
             return
         }
         currentPage += 1
         downloads[downloadIndex].progress = currentPage
         let download = downloads[downloadIndex]
-        Task {
-            await delegate?.downloadProgressChanged(download: download)
-        }
+        await delegate?.downloadProgressChanged(download: download)
         if let failedPage {
             failedPages += 1
             failedPageNumbers.append(failedPage)
@@ -475,6 +505,8 @@ extension DownloadTask {
     }
 
     private func handleChapterDownloadFinish(download: Download) async {
+        guard running && !Task.isCancelled else { return }
+
         let tmpDirectory = cache.tmpDirectory(for: download.chapterIdentifier)
 
         if failedPages == pages.count {
@@ -544,7 +576,6 @@ extension DownloadTask {
         currentPage = 0
         failedPages = 0
         failedPageNumbers = []
-        await next()
     }
 
     // store file with failed pages in failed download directory

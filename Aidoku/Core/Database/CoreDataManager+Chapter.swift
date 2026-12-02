@@ -137,7 +137,9 @@ extension CoreDataManager {
                         mangaId: mangaId,
                         sourceOrder: newChapter.offset
                     )
-                    object.manga = manga
+                    if object.manga != manga {
+                        object.manga = manga
+                    }
                     newChapters.removeAll { $0.element.id == object.id }
                 }
             } else {
