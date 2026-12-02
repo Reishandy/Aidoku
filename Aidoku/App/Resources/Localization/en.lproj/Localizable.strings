@@ -65,6 +65,10 @@
 "COMPRESS_DOWNLOADS" = "Compress Downloads";
 "PARALLEL_DOWNLOADS" = "Parallel Downloads";
 "BACKGROUND_DOWNLOADING" = "Background Downloading";
+"AUTO_DOWNLOAD_NEW_CHAPTERS" = "Auto Download New Chapters";
+"ONLY_AUTO_DOWNLOAD" = "Only Auto Download";
+"WITH_DOWNLOADED_CHAPTERS" = "With downloaded chapters";
+"WITH_ALL_CHAPTERS_READ" = "With all chapters read";
 "METADATA_DETECTED" = "Legacy Metadata Detected";
 "METADATA_DETECTED_TEXT" = "Legacy JSON metadata will be migrated to ComicInfo.xml files.";
 

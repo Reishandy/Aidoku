@@ -943,6 +943,25 @@ extension Settings {
                 )
             )
         }
+        baseItems.append(contentsOf: [
+            .init(
+                key: AppSettings.downloads.autoDownload.key,
+                title: NSLocalizedString("AUTO_DOWNLOAD_NEW_CHAPTERS"),
+                value: .toggle(.init())
+            ),
+            .init(
+                key: AppSettings.downloads.autoDownloadConditions.key,
+                title: NSLocalizedString("ONLY_AUTO_DOWNLOAD"),
+                requires: AppSettings.downloads.autoDownload.key,
+                value: .multiselect(.init(
+                    values: ["hasDownloads", "allRead"],
+                    titles: [
+                        NSLocalizedString("WITH_DOWNLOADED_CHAPTERS"),
+                        NSLocalizedString("WITH_ALL_CHAPTERS_READ")
+                    ]
+                ))
+            )
+        ])
         return [
             .init(
                 title: NSLocalizedString("SETTINGS"),

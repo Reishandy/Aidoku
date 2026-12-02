@@ -587,6 +587,8 @@ extension MangaManager {
 
         let isBackground = await UIApplication.shared.applicationState != .active
         let notificationsEnabled = isBackground && NotificationManager.shared.isEnabled()
+        let autoDownloadEnabled = AppSettings.downloads.autoDownload.get()
+        let checkAllRead = autoDownloadEnabled && AppSettings.downloads.autoDownloadConditions.get().contains("allRead")
         var pendingNotifications: [NotificationManager.NewChaptersSummary] = []
 
         let newDetails = await {
@@ -613,7 +615,12 @@ extension MangaManager {
                 let mangaId = manga.identifier
                 let mangaTitle = manga.title
 
-                let summary = await CoreDataManager.shared.container.performBackgroundTask { context -> NotificationManager.NewChaptersSummary? in
+                let updateResult = await CoreDataManager.shared.container.performBackgroundTask { context -> (
+                    summary: NotificationManager.NewChaptersSummary?,
+                    manga: AidokuRunner.Manga?,
+                    newChapters: [AidokuRunner.Chapter],
+                    allExistingChaptersRead: Bool
+                ) in
                     guard
                         let libraryObject = CoreDataManager.shared.getLibraryManga(
                             mangaId: mangaId,
@@ -621,7 +628,7 @@ extension MangaManager {
                         ),
                         let mangaObject = libraryObject.manga
                     else {
-                        return nil
+                        return (nil, nil, [], false)
                     }
 
                     // update details
@@ -630,7 +637,25 @@ extension MangaManager {
                     }
 
                     // update chapters
-                    guard let chapters = newManga.chapters, !chapters.isEmpty else { return nil }
+                    guard let chapters = newManga.chapters, !chapters.isEmpty else {
+                        return (nil, nil, [], false)
+                    }
+
+                    // check read status before inserting new chapters so newly added chapters aren't counted as unread
+                    let normalizedScanlators = mangaObject.scanlatorFilter?.isEmpty == false ? mangaObject.scanlatorFilter : nil
+                    let allExistingChaptersRead = checkAllRead
+                        && CoreDataManager.shared.unreadCount(
+                            mangaId: mangaId,
+                            lang: mangaObject.langFilter,
+                            scanlators: normalizedScanlators,
+                            context: context
+                        ) == 0
+                        && CoreDataManager.shared.readCount(
+                            mangaId: mangaId,
+                            lang: mangaObject.langFilter,
+                            scanlators: normalizedScanlators,
+                            context: context
+                        ) > 0
 
                     let newChapters = CoreDataManager.shared.setChapters(
                         chapters,
@@ -638,13 +663,14 @@ extension MangaManager {
                         context: context
                     )
                     var notifiableCount = 0
+                    var chaptersToAutoDownload: [AidokuRunner.Chapter] = []
                     if !newChapters.isEmpty {
                         // add manga updates
                         let scanlatorFilter = mangaObject.scanlatorFilter ?? []
                         for chapter in newChapters
                         where
-                            mangaObject.langFilter != nil ? chapter.lang == mangaObject.langFilter : true
-                            && !scanlatorFilter.isEmpty ? scanlatorFilter.contains(chapter.scanlator ?? "") : true
+                            (mangaObject.langFilter != nil ? chapter.lang == mangaObject.langFilter : true)
+                            && (!scanlatorFilter.isEmpty ? scanlatorFilter.contains(chapter.scanlator ?? "") : true)
                         {
                             CoreDataManager.shared.createMangaUpdate(
                                 mangaId: mangaId,
@@ -652,6 +678,9 @@ extension MangaManager {
                                 context: context
                             )
                             notifiableCount += 1
+                            if autoDownloadEnabled && !chapter.locked && chapter.history?.completed != true {
+                                chaptersToAutoDownload.append(chapter.toNewChapter())
+                            }
                         }
                         libraryObject.lastChapter = chapters.compactMap { $0.dateUploaded }.max()
                         libraryObject.lastUpdatedChapters = Date.now
@@ -665,17 +694,33 @@ extension MangaManager {
                         try? context.save()
                     }
 
-                    guard notifiableCount > 0 else { return nil }
-                    let title = mangaObject.title.isEmpty ? (mangaTitle ?? "") : mangaObject.title
-                    return NotificationManager.NewChaptersSummary(
-                        mangaIdentifier: mangaId,
-                        mangaTitle: title,
-                        chapterCount: notifiableCount
+                    let summary: NotificationManager.NewChaptersSummary? = if notifiableCount > 0 {
+                        NotificationManager.NewChaptersSummary(
+                            mangaIdentifier: mangaId,
+                            mangaTitle: mangaObject.title.isEmpty ? (mangaTitle ?? "") : mangaObject.title,
+                            chapterCount: notifiableCount
+                        )
+                    } else {
+                        nil
+                    }
+                    return (
+                        summary,
+                        chaptersToAutoDownload.isEmpty ? nil : mangaObject.toNewManga(),
+                        chaptersToAutoDownload,
+                        allExistingChaptersRead
                     )
                 }
 
-                if notificationsEnabled, let summary {
+                if notificationsEnabled, let summary = updateResult.summary {
                     pendingNotifications.append(summary)
+                }
+
+                if autoDownloadEnabled, !updateResult.newChapters.isEmpty, let downloadManga = updateResult.manga {
+                    await DownloadManager.shared.autoDownload(
+                        manga: downloadManga,
+                        newChapters: updateResult.newChapters,
+                        allExistingChaptersRead: updateResult.allExistingChaptersRead
+                    )
                 }
 
                 completed += 1

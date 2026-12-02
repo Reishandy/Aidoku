@@ -12,7 +12,9 @@ struct DownloadsSettings: Sendable {
             parallel,
             background,
             downloadOnlyOnWifi,
-            deleteDownloadAfterReading
+            deleteDownloadAfterReading,
+            autoDownload,
+            autoDownloadConditions
         ]
     }
 
@@ -22,4 +24,7 @@ struct DownloadsSettings: Sendable {
 
     let downloadOnlyOnWifi = SettingsKey<Bool>("Library.downloadOnlyOnWifi", default: false)
     let deleteDownloadAfterReading = SettingsKey<Bool>("Library.deleteDownloadAfterReading", default: false)
+
+    let autoDownload = SettingsKey<Bool>("Downloads.autoDownload", default: false)
+    let autoDownloadConditions = SettingsKey<[String]>("Downloads.autoDownloadConditions", default: [])
 }

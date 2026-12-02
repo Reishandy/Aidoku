@@ -529,12 +529,15 @@ extension MangaView.ViewModel {
 
             // update manga in db
             if inLibrary {
-                let resultManga: AidokuRunner.Manga? =
+                let autoDownloadEnabled = AppSettings.downloads.autoDownload.get()
+                let checkAllRead = autoDownloadEnabled && AppSettings.downloads.autoDownloadConditions.get().contains("allRead")
+
+                let updateResult =
                     await CoreDataManager.shared.container.performBackgroundTask { [
                         newManga,
                         chapterLangFilter,
                         chapterScanlatorFilter
-                    ] context in
+                    ] context -> (manga: AidokuRunner.Manga?, newChapters: [AidokuRunner.Chapter], allExistingChaptersRead: Bool) in
                         guard
                             let libraryObject = CoreDataManager.shared.getLibraryManga(
                                 mangaId: mangaId,
@@ -542,12 +545,29 @@ extension MangaView.ViewModel {
                             ),
                             let mangaObject = libraryObject.manga
                         else {
-                            return nil
+                            return (nil, [], false)
                         }
 
                         // update details
                         mangaObject.load(from: newManga)
 
+                        // check read status before inserting new chapters so newly added chapters aren't counted as unread
+                        let normalizedScanlators = chapterScanlatorFilter.isEmpty ? nil : chapterScanlatorFilter
+                        let allExistingChaptersRead = checkAllRead
+                            && CoreDataManager.shared.unreadCount(
+                                mangaId: mangaId,
+                                lang: chapterLangFilter,
+                                scanlators: normalizedScanlators,
+                                context: context
+                            ) == 0
+                            && CoreDataManager.shared.readCount(
+                                mangaId: mangaId,
+                                lang: chapterLangFilter,
+                                scanlators: normalizedScanlators,
+                                context: context
+                            ) > 0
+
+                        var chaptersToAutoDownload: [AidokuRunner.Chapter] = []
                         if let chapters = newManga.chapters {
                             let newChapters = CoreDataManager.shared.setChapters(
                                 chapters,
@@ -558,14 +578,17 @@ extension MangaView.ViewModel {
                                 // add manga updates
                                 for chapter in newChapters
                                 where
-                                    chapterLangFilter != nil ? chapter.lang == chapterLangFilter : true
-                                    && !chapterScanlatorFilter.isEmpty ? chapterScanlatorFilter.contains(chapter.scanlator ?? "") : true
+                                    (chapterLangFilter != nil ? chapter.lang == chapterLangFilter : true)
+                                    && (!chapterScanlatorFilter.isEmpty ? chapterScanlatorFilter.contains(chapter.scanlator ?? "") : true)
                                 {
                                     CoreDataManager.shared.createMangaUpdate(
                                         mangaId: mangaId,
                                         chapterObject: chapter,
                                         context: context
                                     )
+                                    if autoDownloadEnabled && !chapter.locked && chapter.history?.completed != true {
+                                        chaptersToAutoDownload.append(chapter.toNewChapter())
+                                    }
                                 }
                                 libraryObject.lastChapter = chapters.compactMap { $0.dateUploaded }.max()
                                 libraryObject.lastUpdatedChapters = Date.now
@@ -581,14 +604,22 @@ extension MangaView.ViewModel {
 
                         try? context.save()
 
-                        return mangaObject.toNewManga()
+                        return (mangaObject.toNewManga(), chaptersToAutoDownload, allExistingChaptersRead)
                     }
 
                 if newManga.chapters != nil {
                     await markUpdatesViewed()
                 }
 
-                if var resultManga {
+                if autoDownloadEnabled, !updateResult.newChapters.isEmpty, let downloadManga = updateResult.manga {
+                    await DownloadManager.shared.autoDownload(
+                        manga: downloadManga,
+                        newChapters: updateResult.newChapters,
+                        allExistingChaptersRead: updateResult.allExistingChaptersRead
+                    )
+                }
+
+                if var resultManga = updateResult.manga {
                     resultManga.chapters = newManga.chapters
                     newManga = resultManga
                 }

@@ -227,6 +227,49 @@ extension DownloadManager {
         await download(manga: manga, chapters: chaptersToDownload)
     }
 
+    /// Automatically download newly added chapters if enabled and conditions are met.
+    func autoDownload(
+        manga: AidokuRunner.Manga,
+        newChapters: [AidokuRunner.Chapter],
+        allExistingChaptersRead: Bool
+    ) async {
+        guard
+            AppSettings.downloads.autoDownload.get(),
+            !manga.isLocal(),
+            !newChapters.isEmpty
+        else {
+            return
+        }
+
+        if AppSettings.downloads.downloadOnlyOnWifi.get(), Reachability.getConnectionType() != .wifi {
+            return
+        }
+
+        let conditions = AppSettings.downloads.autoDownloadConditions.get()
+        if !conditions.isEmpty {
+            let hasDownloads = conditions.contains("hasDownloads") && downloadsCount(for: manga.identifier) > 0
+            let allRead = conditions.contains("allRead") && allExistingChaptersRead
+            guard hasDownloads || allRead else { return }
+        }
+
+        let queuedDownloads = await queue.queue[manga.sourceKey] ?? []
+        let queuedChapters = Set(queuedDownloads.map(\.chapterIdentifier))
+
+        var chaptersToDownload: [AidokuRunner.Chapter] = []
+        for chapter in newChapters.reversed() {
+            guard !chapter.locked else { continue }
+            let identifier = ChapterIdentifier(sourceKey: manga.sourceKey, mangaKey: manga.key, chapterKey: chapter.key)
+            guard !queuedChapters.contains(identifier) else { continue }
+            let downloaded = await isChapterDownloaded(chapter: identifier)
+            if !downloaded {
+                chaptersToDownload.append(chapter)
+            }
+        }
+
+        guard !chaptersToDownload.isEmpty else { return }
+        await download(manga: manga, chapters: chaptersToDownload)
+    }
+
     /// Download given chapters from a manga.
     func download(manga: AidokuRunner.Manga, chapters: [AidokuRunner.Chapter]) async {
         let downloads = await queue.add(chapters: chapters, manga: manga, autoStart: true)
