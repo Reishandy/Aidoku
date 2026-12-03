@@ -340,3 +340,14 @@ extension View {
         }
     }
 }
+
+extension View {
+    @ContentBuilder
+    func softScrollEdgeEffectOniOS27() -> some View {
+        if #available(iOS 27.0, *) {
+            self.scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+        } else {
+            self
+        }
+    }
+}

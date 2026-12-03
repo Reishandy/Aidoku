@@ -84,6 +84,8 @@ class ReaderPagedTextViewController: BaseObservingViewController {
     override func configure() {
         pageViewController.delegate = self
         pageViewController.dataSource = self
+        (pageViewController.view.subviews.first(where: { $0 is UIScrollView }) as? UIScrollView)?
+            .applySoftEdgeEffectsOniOS27()
 
         addChild(pageViewController)
         view.addSubview(pageViewController.view)

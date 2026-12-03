@@ -88,6 +88,7 @@ struct SearchContentView: View {
         .onChange(of: filters) { newValue in
             viewModel.updateFilters(newValue)
         }
+        .softScrollEdgeEffectOniOS27()
     }
 
     var historyItems: some View {

@@ -710,7 +710,11 @@ extension LibraryViewController {
 
     @objc func openMangaUpdates() {
         let path = NavigationCoordinator(rootViewController: self)
-        let viewController = UIHostingController(rootView: MangaUpdatesView().environmentObject(path))
+        let viewController = UIHostingController(
+            rootView: MangaUpdatesView()
+                .environmentObject(path)
+                .softScrollEdgeEffectOniOS27()
+        )
         viewController.navigationItem.largeTitleDisplayMode = .never
         viewController.navigationItem.title = NSLocalizedString("MANGA_UPDATES")
         navigationController?.pushViewController(viewController, animated: true)

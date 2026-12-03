@@ -595,6 +595,7 @@ extension NewSourceViewController {
             let hostingController = UIHostingController(
                 rootView: SourceSettingsView(source: self.source)
                     .environmentObject(coordinator)
+                    .softScrollEdgeEffectOniOS27()
             )
             let navigationController = UINavigationController(rootViewController: hostingController)
             navigationController.navigationBar.prefersLargeTitles = true

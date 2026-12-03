@@ -174,6 +174,7 @@ struct SourceHomeContentView: View {
                 containerWidth = width
             }
         }
+        .softScrollEdgeEffectOniOS27()
     }
 
     @ContentBuilder

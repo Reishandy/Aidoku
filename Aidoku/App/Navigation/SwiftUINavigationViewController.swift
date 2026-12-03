@@ -27,7 +27,9 @@ private struct ModelWrapper<Content: View>: View {
     let addDismissButton: Bool
 
     var body: some View {
-        let view = rootView.environmentObject(path)
+        let view = rootView
+            .environmentObject(path)
+            .softScrollEdgeEffectOniOS27()
         if addDismissButton {
             view
                 .toolbar {

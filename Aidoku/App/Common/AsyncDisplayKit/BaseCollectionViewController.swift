@@ -16,6 +16,7 @@ class BaseCollectionViewController: BaseObservingViewController, UICollectionVie
         collectionView.delaysContentTouches = false
         collectionView.alwaysBounceVertical = true
         collectionView.showsHorizontalScrollIndicator = false
+        collectionView.applySoftEdgeEffectsOniOS27()
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(collectionView)
     }

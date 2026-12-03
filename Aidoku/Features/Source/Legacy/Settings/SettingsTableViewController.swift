@@ -44,6 +44,7 @@ class SettingsTableViewController: UITableViewController {
 
         tableView.sectionHeaderTopPadding = 0
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "UITableViewCell")
+        tableView.applySoftEdgeEffectsOniOS27()
     }
 }
 

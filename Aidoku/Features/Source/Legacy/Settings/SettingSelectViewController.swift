@@ -77,6 +77,7 @@ class SettingSelectViewController: UITableViewController {
         tableView.delaysContentTouches = false
 
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "UITableViewCell")
+        tableView.applySoftEdgeEffectsOniOS27()
     }
 
     override func viewWillAppear(_ animated: Bool) {

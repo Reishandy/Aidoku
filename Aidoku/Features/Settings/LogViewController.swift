@@ -29,6 +29,7 @@ class LogViewController: UIViewController {
         textView.font = UIFont(name: "Menlo", size: 12)
         textView.textColor = .label
         textView.isEditable = false
+        textView.applySoftEdgeEffectsOniOS27()
         textView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(textView)
 

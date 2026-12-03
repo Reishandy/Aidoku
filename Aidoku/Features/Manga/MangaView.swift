@@ -263,6 +263,7 @@ struct MangaView: View {
                 .toolbar {
                     toolbarContentiOS26
                 }
+                .softScrollEdgeEffectOniOS27()
         } else {
             list
                 .toolbar {

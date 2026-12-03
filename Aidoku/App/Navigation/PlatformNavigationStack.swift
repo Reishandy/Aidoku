@@ -16,6 +16,7 @@ struct PlatformNavigationStack<Content: View>: View {
             NavigationStack {
                 content
             }
+            .softScrollEdgeEffectOniOS27()
         } else {
             NavigationView {
                 content

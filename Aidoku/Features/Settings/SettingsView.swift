@@ -512,6 +512,7 @@ extension SettingsView {
         )
         .settingPageContent(pageContentHandler)
         .settingCustomContent(customContentHandler)
+        .softScrollEdgeEffectOniOS27()
 
         let controller = UIHostingController(rootView: content)
         let hasHeaderView = targetPage.icon != nil && targetPage.info != nil

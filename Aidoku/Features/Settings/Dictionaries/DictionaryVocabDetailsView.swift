@@ -198,6 +198,7 @@ struct DictionaryVocabDetailsView: View {
         .introspect(.navigationStack, on: .iOS(.v18, .v26, .v27)) { entity in
             path = NavigationCoordinator(rootViewController: entity)
         }
+        .softScrollEdgeEffectOniOS27()
     }
 
     private func lookup() {

@@ -98,6 +98,7 @@ class TextDoublePageViewController: UIViewController {
         tv.isUserInteractionEnabled = false  // Let taps pass through to parent tap zones
         tv.textContainer.lineFragmentPadding = 0  // Match paginator's layout width
         tv.backgroundColor = ReaderTextTheme.getCurrentBackground()
+        tv.applySoftEdgeEffectsOniOS27()
         return tv
     }
 }

@@ -308,6 +308,7 @@ private struct DictionaryInfoView: View {
                 }.value
             }
         }
+        .softScrollEdgeEffectOniOS27()
         .presentationDetents([.medium])
     }
 
@@ -405,6 +406,7 @@ private struct DictionaryRecommendedListView: View {
                 SafariView(url: $safariUrl)
             }
         }
+        .softScrollEdgeEffectOniOS27()
         .presentationDetents([.medium])
     }
 

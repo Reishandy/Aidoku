@@ -72,7 +72,9 @@ struct HomeFiltersView: View {
                                                 .foregroundStyle(.primary)
                                             }
                                         }
-                                        let hostingController = UIHostingController(rootView: view)
+                                        let hostingController = UIHostingController(
+                                            rootView: view.softScrollEdgeEffectOniOS27()
+                                        )
                                         hostingController.title = component.title
                                         hostingController.navigationItem.largeTitleDisplayMode = .never
                                         path.push(hostingController)

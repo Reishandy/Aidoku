@@ -19,6 +19,7 @@ class BaseTableViewController: BaseObservingViewController, UITableViewDelegate 
         tableView.delegate = self
         tableView.delaysContentTouches = false
         tableView.showsHorizontalScrollIndicator = false
+        tableView.applySoftEdgeEffectsOniOS27()
         tableView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tableView)
     }

@@ -80,8 +80,11 @@ class TabBarController: UITabBarController {
         searchNavigationController = searchViewController
 
         let historyPath = NavigationCoordinator(rootViewController: nil)
-        let historyHostingController = UIHostingController(rootView: HistoryView()
-            .environmentObject(historyPath))
+        let historyHostingController = UIHostingController(
+            rootView: HistoryView()
+                .environmentObject(historyPath)
+                .softScrollEdgeEffectOniOS27()
+        )
         historyPath.rootViewController = historyHostingController
         let historyViewController = NavigationController(rootViewController: historyHostingController)
         historyNavigationController = historyViewController
@@ -96,10 +99,15 @@ class TabBarController: UITabBarController {
                 }.introspect(.navigationStack, on: .iOS(.v26, .v27)) { entity in
                     settingsPath.rootViewController = entity
                 }
+                .softScrollEdgeEffectOniOS27()
             )
         } else {
             // this breaks the zoom transitions from the toolbar buttons in the backups setting page on ios 18 / ipads
-            let hosting = UIHostingController(rootView: SettingsView().environmentObject(settingsPath))
+            let hosting = UIHostingController(
+                rootView: SettingsView()
+                    .environmentObject(settingsPath)
+                    .softScrollEdgeEffectOniOS27()
+            )
             let entity = NavigationController(rootViewController: hosting)
             entity.navigationBar.prefersLargeTitles = true
             settingsPath.rootViewController = entity

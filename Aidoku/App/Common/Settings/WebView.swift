@@ -38,6 +38,7 @@ struct WebView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> WKWebView {
+        webView.scrollView.applySoftEdgeEffectsOniOS27()
         webView.load(URLRequest(url: url))
         webView.navigationDelegate = context.coordinator
         return webView

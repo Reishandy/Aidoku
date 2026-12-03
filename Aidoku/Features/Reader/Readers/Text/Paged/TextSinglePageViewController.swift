@@ -16,6 +16,7 @@ class TextSinglePageViewController: UIViewController {
         tv.isUserInteractionEnabled = false  // Let taps pass through to parent tap zones
         tv.backgroundColor = ReaderTextTheme.getCurrentBackground()
         tv.font = .systemFont(ofSize: 18)
+        tv.applySoftEdgeEffectsOniOS27()
         return tv
     }()
 

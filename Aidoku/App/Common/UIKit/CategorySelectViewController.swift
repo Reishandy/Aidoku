@@ -32,6 +32,7 @@ class CategorySelectViewController: UITableViewController {
         navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(addCategory))
 
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "UITableViewCell")
+        tableView.applySoftEdgeEffectsOniOS27()
 
         Task {
             (categories, selectedCategories) = await CoreDataManager.shared.container.performBackgroundTask { context in
