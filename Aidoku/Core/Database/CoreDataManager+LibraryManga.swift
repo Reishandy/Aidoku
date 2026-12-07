@@ -51,6 +51,21 @@ extension CoreDataManager {
         return (try? context.count(for: request)) ?? 0 > 0
     }
 
+    /// Check if any library manga objects exist (optionally in a category).
+    func hasLibraryManga(
+        category: String? = nil,
+        context: NSManagedObjectContext
+    ) -> Bool {
+        let request = LibraryMangaObject.fetchRequest()
+        if let category {
+            request.predicate = NSPredicate(format: "manga != nil AND any categories.title = %@", category)
+        } else {
+            request.predicate = NSPredicate(format: "manga != nil")
+        }
+        request.fetchLimit = 1
+        return ((try? context.count(for: request)) ?? 0) > 0
+    }
+
     /// Set LibraryManga opened date to current date.
     func setOpened(mangaId: MangaIdentifier) async {
         await container.performBackgroundTask { context in

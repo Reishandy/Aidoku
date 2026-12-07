@@ -13,8 +13,15 @@ import os
 import UIKit
 
 actor MangaManager {
+    private enum LibraryRefreshStatus: Sendable {
+        case completed
+        case skippedNoWifi
+        case skippedEmpty
+        case cancelled
+    }
+
     private struct LibraryRefreshOutcome: Sendable {
-        let completed: Bool
+        let status: LibraryRefreshStatus
         let queuedAutoDownloads: Bool
     }
 
@@ -52,6 +59,7 @@ actor MangaManager {
     private var skipReachabilityCheck: Bool = false
 
     private static let maxConcurrentLibraryUpdateTasks = 10
+    private static let deferredRefreshRetryInterval: TimeInterval = 3600
 
     nonisolated func getNextChapter(
         manga: AidokuRunner.Manga,
@@ -402,17 +410,22 @@ extension MangaManager {
         }
 
         Task { @Sendable in
-            let completed = await self.runBackgroundLibraryRefresh(bgTask: task)
-            completionGuard.complete(
-                success: completed,
-                reason: completed ? "completed" : "cancelled_or_expired"
-            )
-            if completed {
-                let isForeground = await MainActor.run { UIApplication.shared.applicationState != .background }
-                if isForeground {
-                    await DownloadManager.shared.startQueuedDownloadsIfNeeded()
-                }
-                await self.scheduleLibraryRefresh()
+            let status = await self.runBackgroundLibraryRefresh(bgTask: task)
+            switch status {
+                case .completed:
+                    completionGuard.complete(success: true, reason: "completed")
+                    let isForeground = await MainActor.run { UIApplication.shared.applicationState != .background }
+                    if isForeground {
+                        await DownloadManager.shared.startQueuedDownloadsIfNeeded()
+                    }
+                    await self.scheduleLibraryRefresh()
+                case .skippedNoWifi:
+                    completionGuard.complete(success: false, reason: "skipped_no_wifi")
+                    await self.scheduleDeferredLibraryRefresh()
+                case .skippedEmpty:
+                    completionGuard.complete(success: true, reason: "skipped_empty")
+                case .cancelled:
+                    completionGuard.complete(success: false, reason: "cancelled_or_expired")
             }
         }
     }
@@ -427,25 +440,77 @@ extension MangaManager {
         activeBackgroundProgressTask = nil
     }
 
-    private func runBackgroundLibraryRefresh(bgTask: BGTask) async -> Bool {
+    private func runBackgroundLibraryRefresh(bgTask: BGTask) async -> LibraryRefreshStatus {
         let progressTask = bgTask as? ProgressReporting
         return await refreshLibraryInternal(
             category: targetCategory,
+            skipReachabilityCheck: skipReachabilityCheck,
             forceAll: false,
             bgTask: bgTask,
             progressTask: progressTask
         )
     }
 
-    func scheduleLibraryRefresh() {
-        let lastUpdated = AppSettings.library.lastUpdated.get()
-        let interval: Double = switch AppSettings.library.updateInterval.get() {
+    private nonisolated func isBlockedByNoWifi(skipReachabilityCheck: Bool) -> Bool {
+        !skipReachabilityCheck
+            && AppSettings.library.updateOnlyOnWifi.get()
+            && Reachability.getConnectionType() != .wifi
+    }
+
+    private nonisolated func libraryUpdateInterval() -> Double {
+        switch AppSettings.library.updateInterval.get() {
             case "12hours": 43200
             case "daily": 86400
             case "2days": 172800
             case "weekly": 604800
             default: 0
         }
+    }
+
+    private func hasLibraryManga(category: String?) async -> Bool {
+        await CoreDataManager.shared.container.performBackgroundTask { context in
+            CoreDataManager.shared.hasLibraryManga(category: category, context: context)
+        }
+    }
+
+    private func submitScheduledLibraryRefresh(earliestBeginDate: Date) {
+#if !targetEnvironment(simulator)
+        // schedule task for the future
+        let request = BGProcessingTaskRequest(identifier: Self.taskIdentifier)
+        request.earliestBeginDate = earliestBeginDate
+        request.requiresExternalPower = false
+        request.requiresNetworkConnectivity = true
+
+        Task {
+            do {
+                try await BGTaskScheduler.shared.submit(request: request)
+                BGTaskScheduler.logger.info(
+                    "Scheduled BGProcessingTaskRequest id=\(Self.taskIdentifier, privacy: .public) earliestBeginDate=\(earliestBeginDate)"
+                )
+            } catch {
+                BGTaskScheduler.logSubmissionError(error, identifier: Self.taskIdentifier, context: "Library refresh BGProcessingTask submit")
+                LogManager.logger.error("Could not schedule library refresh: \(error)")
+            }
+        }
+#endif
+    }
+
+    private func scheduleDeferredLibraryRefresh() {
+        let interval = libraryUpdateInterval()
+        guard interval > 0 else {
+#if !targetEnvironment(simulator)
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
+#endif
+            return
+        }
+        submitScheduledLibraryRefresh(
+            earliestBeginDate: Date.now.addingTimeInterval(min(interval, Self.deferredRefreshRetryInterval))
+        )
+    }
+
+    func scheduleLibraryRefresh() {
+        let lastUpdated = AppSettings.library.lastUpdated.get()
+        let interval = libraryUpdateInterval()
         guard interval > 0 else {
 #if !targetEnvironment(simulator)
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
@@ -456,8 +521,16 @@ extension MangaManager {
 
         if nextUpdateTime < Date.now {
             guard !AppSettings.flags.libraryRefreshInProgress.get() else { return }
+            guard !isBlockedByNoWifi(skipReachabilityCheck: false) else {
+                BGTaskScheduler.logger.info(
+                    "Deferring overdue library refresh because Wi-Fi is required and unavailable"
+                )
+                scheduleDeferredLibraryRefresh()
+                return
+            }
             // interval time has passed, refresh now
             Task {
+                guard await hasLibraryManga(category: nil) else { return }
                 let isForeground = await MainActor.run { UIApplication.shared.applicationState == .active }
                 if isForeground {
                     await backgroundRefreshLibrary()
@@ -466,31 +539,26 @@ extension MangaManager {
                 }
             }
         } else {
-#if !targetEnvironment(simulator)
-            // schedule task for the future
-            let request = BGProcessingTaskRequest(identifier: Self.taskIdentifier)
-            request.earliestBeginDate = nextUpdateTime
-            request.requiresExternalPower = false
-            request.requiresNetworkConnectivity = true
-
-            Task {
-                do {
-                    try await BGTaskScheduler.shared.submit(request: request)
-                    BGTaskScheduler.logger.info(
-                        "Scheduled BGProcessingTaskRequest id=\(Self.taskIdentifier, privacy: .public) earliestBeginDate=\(nextUpdateTime)"
-                    )
-                } catch {
-                    BGTaskScheduler.logSubmissionError(error, identifier: Self.taskIdentifier, context: "Library refresh BGProcessingTask submit")
-                    LogManager.logger.error("Could not schedule library refresh: \(error)")
-                }
-            }
-#endif
+            submitScheduledLibraryRefresh(earliestBeginDate: nextUpdateTime)
         }
     }
 
     func backgroundRefreshLibrary(category: String? = nil, skipReachabilityCheck: Bool = false) async {
-        targetCategory = category
-        self.skipReachabilityCheck = skipReachabilityCheck
+        guard !isBlockedByNoWifi(skipReachabilityCheck: skipReachabilityCheck) else {
+            BGTaskScheduler.logger.info(
+                "Skipping library refresh because Wi-Fi is required and unavailable"
+            )
+            scheduleDeferredLibraryRefresh()
+            return
+        }
+        guard await hasLibraryManga(category: category) else {
+            return
+        }
+
+        if libraryRefreshTask == nil && !isSubmittingContinuedRefresh {
+            targetCategory = category
+            self.skipReachabilityCheck = skipReachabilityCheck
+        }
 
 #if !targetEnvironment(simulator)
         if
@@ -535,17 +603,19 @@ extension MangaManager {
         }
 #endif
 
-        await refreshLibrary(category: category)
+        await refreshLibrary(category: category, skipReachabilityCheck: skipReachabilityCheck)
     }
 
     /// Refresh manga objects in library.
     func refreshLibrary(
         category: String? = nil,
+        skipReachabilityCheck: Bool? = nil,
         forceAll: Bool = false,
         task: (ProgressReporting & Sendable)? = nil
     ) async {
         _ = await refreshLibraryInternal(
             category: category,
+            skipReachabilityCheck: skipReachabilityCheck ?? self.skipReachabilityCheck,
             forceAll: forceAll,
             bgTask: nil,
             progressTask: task
@@ -554,10 +624,11 @@ extension MangaManager {
 
     private func refreshLibraryInternal(
         category: String?,
+        skipReachabilityCheck: Bool,
         forceAll: Bool,
         bgTask: BGTask?,
         progressTask: ProgressReporting?
-    ) async -> Bool {
+    ) async -> LibraryRefreshStatus {
         isSubmittingContinuedRefresh = false
 
         if let progressTask {
@@ -573,7 +644,7 @@ extension MangaManager {
         if let existingTask = libraryRefreshTask {
             // wait for already running library refresh
             let outcome = await existingTask.value
-            return outcome.completed
+            return outcome.status
         }
 
         let cancellationFlag = BackgroundCancellationFlag()
@@ -606,10 +677,19 @@ extension MangaManager {
         self.targetCategory = nil
         self.skipReachabilityCheck = false
 
-        if !outcome.completed || cancellationFlag.isCancelled {
+        if cancellationFlag.isCancelled {
             await tabController?.hideAccessoryView()
             activeBackgroundProgressTask = nil
-            return false
+            return .cancelled
+        }
+
+        guard outcome.status == .completed else {
+            await tabController?.hideAccessoryView()
+            activeBackgroundProgressTask = nil
+            if bgTask == nil && outcome.status == .skippedNoWifi {
+                scheduleDeferredLibraryRefresh()
+            }
+            return outcome.status
         }
 
         // wait 0.5s for final progress animation to complete
@@ -618,7 +698,7 @@ extension MangaManager {
 
         guard !cancellationFlag.isCancelled else {
             activeBackgroundProgressTask = nil
-            return false
+            return .cancelled
         }
 
         NotificationCenter.default.post(name: .updateLibrary, object: nil)
@@ -637,7 +717,7 @@ extension MangaManager {
                 let downloadsCompleted = await DownloadManager.shared.runQueuedDownloads(for: progressTask)
                 activeBackgroundProgressTask = nil
                 if !downloadsCompleted {
-                    return false
+                    return .cancelled
                 }
             } else {
                 BGTaskScheduler.logger.info("Auto-downloads queued in background; will start on next foreground activation")
@@ -651,7 +731,7 @@ extension MangaManager {
             scheduleLibraryRefresh()
         }
 
-        return true
+        return .completed
     }
 
     /// Check if a manga should skip updating based on skip options.
@@ -750,33 +830,36 @@ extension MangaManager {
         cancellationFlag: BackgroundCancellationFlag,
         refreshStarted: (() async -> Void)? = nil
     ) async -> LibraryRefreshOutcome {
+        guard !cancellationFlag.isCancelled else { return .init(status: .cancelled, queuedAutoDownloads: false) }
+
+        // check if connected to wi-fi before doing any network or database work
+        guard !isBlockedByNoWifi(skipReachabilityCheck: skipReachabilityCheck) else {
+            return .init(status: .skippedNoWifi, queuedAutoDownloads: false)
+        }
+
         // make sure user agent and sources have loaded before doing library refresh
         _ = await UserAgentProvider.shared.getUserAgent()
         await SourceManager.shared.waitForSourcesLoad()
-        guard !cancellationFlag.isCancelled else { return .init(completed: false, queuedAutoDownloads: false) }
+        guard !cancellationFlag.isCancelled else { return .init(status: .cancelled, queuedAutoDownloads: false) }
 
         // process failed tracker updates first
         await TrackerManager.shared.processPendingUpdates()
-        guard !cancellationFlag.isCancelled else { return .init(completed: false, queuedAutoDownloads: false) }
+        guard !cancellationFlag.isCancelled else { return .init(status: .cancelled, queuedAutoDownloads: false) }
 
         // fetch all library items from db
         let allManga = await CoreDataManager.shared.container.performBackgroundTask { context in
             CoreDataManager.shared.getLibraryManga(category: category, context: context).compactMap { $0.manga?.toManga() }
         }
-        guard !cancellationFlag.isCancelled else { return .init(completed: false, queuedAutoDownloads: false) }
+        guard !cancellationFlag.isCancelled else { return .init(status: .cancelled, queuedAutoDownloads: false) }
 
         // ensure there are manga to update
         guard !allManga.isEmpty else {
-            return .init(completed: true, queuedAutoDownloads: false)
+            return .init(status: .skippedEmpty, queuedAutoDownloads: false)
         }
 
-        // check if connected to wi-fi
-        if
-            !skipReachabilityCheck,
-            AppSettings.library.updateOnlyOnWifi.get(),
-            Reachability.getConnectionType() != .wifi
-        {
-            return .init(completed: true, queuedAutoDownloads: false)
+        // re-check wi-fi in case connectivity changed while waiting for sources
+        guard !isBlockedByNoWifi(skipReachabilityCheck: skipReachabilityCheck) else {
+            return .init(status: .skippedNoWifi, queuedAutoDownloads: false)
         }
 
         let skipOptions = forceAll ? [] : AppSettings.library.skipTitles.get()
@@ -799,7 +882,7 @@ extension MangaManager {
                 )
             }
         }
-        guard !cancellationFlag.isCancelled else { return .init(completed: false, queuedAutoDownloads: false) }
+        guard !cancellationFlag.isCancelled else { return .init(status: .cancelled, queuedAutoDownloads: false) }
 
         let total = filteredManga.count
         var completed = 0
@@ -824,7 +907,7 @@ extension MangaManager {
 
         for manga in filteredManga {
             guard !cancellationFlag.isCancelled else {
-                return .init(completed: false, queuedAutoDownloads: queuedAutoDownloads)
+                return .init(status: .cancelled, queuedAutoDownloads: queuedAutoDownloads)
             }
 
             guard
@@ -832,7 +915,7 @@ extension MangaManager {
                     .getMangaUpdate(manga: manga.toNew(), needsDetails: updateMetadata, needsChapters: true)
             else {
                 guard !cancellationFlag.isCancelled else {
-                    return .init(completed: false, queuedAutoDownloads: queuedAutoDownloads)
+                    return .init(status: .cancelled, queuedAutoDownloads: queuedAutoDownloads)
                 }
                 completed += 1
                 progress.completedUnitCount = Int64(completed)
@@ -842,7 +925,7 @@ extension MangaManager {
             }
 
             guard !cancellationFlag.isCancelled else {
-                return .init(completed: false, queuedAutoDownloads: queuedAutoDownloads)
+                return .init(status: .cancelled, queuedAutoDownloads: queuedAutoDownloads)
             }
 
             if updateMetadata {
@@ -857,7 +940,7 @@ extension MangaManager {
             )
 
             guard !cancellationFlag.isCancelled else {
-                return .init(completed: false, queuedAutoDownloads: queuedAutoDownloads)
+                return .init(status: .cancelled, queuedAutoDownloads: queuedAutoDownloads)
             }
 
             if notificationsEnabled, let summary = updateResult.summary {
@@ -881,7 +964,7 @@ extension MangaManager {
         }
 
         guard !cancellationFlag.isCancelled else {
-            return .init(completed: false, queuedAutoDownloads: queuedAutoDownloads)
+            return .init(status: .cancelled, queuedAutoDownloads: queuedAutoDownloads)
         }
 
         if notificationsEnabled, !pendingNotifications.isEmpty {
@@ -896,7 +979,7 @@ extension MangaManager {
         }
 
         AppSettings.library.lastUpdated.set(Date.now)
-        return .init(completed: true, queuedAutoDownloads: queuedAutoDownloads)
+        return .init(status: .completed, queuedAutoDownloads: queuedAutoDownloads)
     }
 
     private func applyLibraryMangaUpdate(
