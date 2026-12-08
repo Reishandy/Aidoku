@@ -36,6 +36,7 @@ actor DownloadQueue {
     private var bgTask: ProgressReporting?
     private var bgTaskContinuation: CheckedContinuation<BackgroundTaskFinishReason, Never>?
     private var isSubmittingBgTask = false
+    private var bgSubmitToken: UUID?
     private var isRunningExternalBgTask = false
     private var lastBgSubtitle: String?
     private var lastLoggedProgressBucket: Int = -1
@@ -77,6 +78,8 @@ actor DownloadQueue {
             let appState = await MainActor.run { UIApplication.shared.applicationState }
             if appState == .active {
                 register()
+                let token = UUID()
+                bgSubmitToken = token
                 isSubmittingBgTask = true
 
                 let request = BGContinuedProcessingTaskRequest(
@@ -85,24 +88,42 @@ actor DownloadQueue {
                     subtitle: NSLocalizedString("PROCESSING_QUEUE")
                 )
                 request.strategy = .fail
-                BGTaskScheduler.logger.info("Submitting BGContinuedProcessingTaskRequest id=\(Self.taskIdentifier, privacy: .public)")
+                BGTaskScheduler.logger.notice("Submitting BGContinuedProcessingTaskRequest id=\(Self.taskIdentifier, privacy: .public)")
                 do {
                     try await BGTaskScheduler.shared.submit(request: request)
-                    BGTaskScheduler.logger.info("Submitted BGContinuedProcessingTaskRequest id=\(Self.taskIdentifier, privacy: .public)")
+                    BGTaskScheduler.logger.notice("Submitted BGContinuedProcessingTaskRequest id=\(Self.taskIdentifier, privacy: .public)")
+                    Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        await self?.handleBgSubmitTimeout(token: token)
+                    }
                     return
                 } catch {
+                    bgSubmitToken = nil
                     isSubmittingBgTask = false
                     BGTaskScheduler.logSubmissionError(error, identifier: Self.taskIdentifier, context: "Download BGContinuedProcessingTask submit")
                     LogManager.logger.error("Failed to start background downloading: \(error)")
                 }
-            } else if appState == .background {
-                BGTaskScheduler.logger.info("Deferring queued downloads while app is backgrounded without an active BGTask")
+            } else {
+                BGTaskScheduler.logger.notice("Deferring queued downloads while app is not active without an active BGTask")
                 return
             }
         }
 #endif
 
         await initAndResumeTasks()
+    }
+
+    private func handleBgSubmitTimeout(token: UUID) async {
+        guard bgSubmitToken == token, isSubmittingBgTask else { return }
+        bgSubmitToken = nil
+        isSubmittingBgTask = false
+        BGTaskScheduler.logger.warning(
+            "Timed out waiting for BGContinuedProcessingTask launch id=\(Self.taskIdentifier, privacy: .public)"
+        )
+        let isActive = await MainActor.run { UIApplication.shared.applicationState == .active }
+        if isActive, !paused, !queue.isEmpty {
+            await initAndResumeTasks()
+        }
     }
 
     private func initAndResumeTasks() async {
@@ -347,6 +368,7 @@ actor DownloadQueue {
 
 extension DownloadQueue {
     private func setBackgroundTask(_ task: ProgressReporting?) {
+        bgSubmitToken = nil
         isSubmittingBgTask = false
         bgTask = task
         totalDownloads = queue.values.reduce(0) { $0 + $1.count }
@@ -355,6 +377,7 @@ extension DownloadQueue {
         lastBgSubtitle = nil
         lastLoggedProgressBucket = -1
         if let task {
+            task.progress.totalUnitCount = 1
             task.progress.completedUnitCount = 0
             updateBackgroundTaskProgress()
         }
@@ -449,10 +472,14 @@ extension DownloadQueue {
                 }
 
                 let completionGuard = BGTaskCompletionGuard(task: task)
-                BGTaskScheduler.logger.info("Download BGTask launched id=\(task.identifier, privacy: .public)")
+                BGTaskScheduler.logger.notice("Download BGTask launched id=\(task.identifier, privacy: .public)")
 
                 task.expirationHandler = {
                     BGTaskScheduler.logger.warning("Download BGTask expired id=\(task.identifier, privacy: .public)")
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        completionGuard.complete(success: false, reason: "expired_timeout")
+                    }
                     Task {
                         await self.handleBackgroundTaskExpiration()
                         completionGuard.complete(success: false, reason: "expired")
@@ -470,7 +497,7 @@ extension DownloadQueue {
                     completionGuard.complete(success: finishReason != .expired, reason: reason)
                 }
             }
-            BGTaskScheduler.logger.info(
+            BGTaskScheduler.logger.notice(
                 "Registered BGContinuedProcessingTask id=\(Self.taskIdentifier, privacy: .public) success=\(registered)"
             )
         }

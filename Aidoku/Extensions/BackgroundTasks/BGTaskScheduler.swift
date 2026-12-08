@@ -53,7 +53,7 @@ final class BGTaskCompletionGuard: @unchecked Sendable {
         completed = true
         lock.unlock()
 
-        BGTaskScheduler.logger.info(
+        BGTaskScheduler.logger.notice(
             "BGTask setTaskCompleted(\(success)) id=\(self.task.identifier, privacy: .public) reason=\(reason, privacy: .public)"
         )
         task.setTaskCompleted(success: success)

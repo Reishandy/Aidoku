@@ -32,13 +32,24 @@ actor MangaManager {
         let cancellationFlag: BackgroundCancellationFlag
     }
 
-    private struct MangaRefreshUpdateResult: Sendable {
-        let summary: NotificationManager.NewChaptersSummary?
-        let manga: AidokuRunner.Manga?
+    private struct FetchedMangaUpdate: Sendable {
+        let mangaId: MangaIdentifier
+        let mangaTitle: String?
+        let mangaHashValue: Int
+        let newManga: AidokuRunner.Manga
+    }
+
+    private struct QueuedAutoDownload: Sendable {
+        let manga: AidokuRunner.Manga
         let newChapters: [AidokuRunner.Chapter]
         let allExistingChaptersRead: Bool
+    }
 
-        static let empty = Self(summary: nil, manga: nil, newChapters: [], allExistingChaptersRead: false)
+    private struct BatchRefreshUpdateResult: Sendable {
+        let summaries: [NotificationManager.NewChaptersSummary]
+        let queuedAutoDownloads: [QueuedAutoDownload]
+
+        static let empty = Self(summaries: [], queuedAutoDownloads: [])
     }
 
     static let shared = MangaManager()
@@ -52,13 +63,14 @@ actor MangaManager {
     private var onLibraryRefreshProgress: (@MainActor (Progress) -> Void)?
     private var activeBackgroundProgressTask: ProgressReporting?
     private var isSubmittingContinuedRefresh = false
+    private var continuedRefreshSubmitToken: UUID?
     private var lastBgSubtitle: String?
     private var lastLoggedRefreshProgressBucket: Int = -1
 
     private var targetCategory: String?
     private var skipReachabilityCheck: Bool = false
 
-    private static let maxConcurrentLibraryUpdateTasks = 10
+    private static let maxConcurrentLibraryUpdateTasks = 6
     private static let deferredRefreshRetryInterval: TimeInterval = 3600
 
     nonisolated func getNextChapter(
@@ -374,7 +386,7 @@ extension MangaManager {
             }
             self.handleRegisteredTask(task)
         }
-        BGTaskScheduler.logger.info(
+        BGTaskScheduler.logger.notice(
             "Registered BGProcessingTask id=\(Self.taskIdentifier, privacy: .public) success=\(registeredScheduled)"
         )
 
@@ -389,7 +401,7 @@ extension MangaManager {
                 }
                 self.handleRegisteredTask(task)
             }
-            BGTaskScheduler.logger.info(
+            BGTaskScheduler.logger.notice(
                 "Registered BGContinuedProcessingTask id=\(Self.continuedTaskIdentifier, privacy: .public) success=\(registeredContinued)"
             )
         }
@@ -399,10 +411,14 @@ extension MangaManager {
 #if !targetEnvironment(simulator)
     private nonisolated func handleRegisteredTask(_ task: BGTask) {
         let completionGuard = BGTaskCompletionGuard(task: task)
-        BGTaskScheduler.logger.info("Library refresh BGTask launched id=\(task.identifier, privacy: .public)")
+        BGTaskScheduler.logger.notice("Library refresh BGTask launched id=\(task.identifier, privacy: .public)")
 
         task.expirationHandler = {
             BGTaskScheduler.logger.warning("Library refresh BGTask expired id=\(task.identifier, privacy: .public)")
+            Task {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                completionGuard.complete(success: false, reason: "expired_timeout")
+            }
             Task {
                 await self.handleBackgroundTaskExpiration()
                 completionGuard.complete(success: false, reason: "expired")
@@ -414,7 +430,7 @@ extension MangaManager {
             switch status {
                 case .completed:
                     completionGuard.complete(success: true, reason: "completed")
-                    let isForeground = await MainActor.run { UIApplication.shared.applicationState != .background }
+                    let isForeground = await MainActor.run { UIApplication.shared.applicationState == .active }
                     if isForeground {
                         await DownloadManager.shared.startQueuedDownloadsIfNeeded()
                     }
@@ -433,6 +449,7 @@ extension MangaManager {
 
     private func handleBackgroundTaskExpiration() async {
         isSubmittingContinuedRefresh = false
+        continuedRefreshSubmitToken = nil
         libraryRefreshCancellation?.cancel()
         libraryRefreshTask?.cancel()
         _ = await libraryRefreshTask?.value
@@ -484,7 +501,7 @@ extension MangaManager {
         Task {
             do {
                 try await BGTaskScheduler.shared.submit(request: request)
-                BGTaskScheduler.logger.info(
+                BGTaskScheduler.logger.notice(
                     "Scheduled BGProcessingTaskRequest id=\(Self.taskIdentifier, privacy: .public) earliestBeginDate=\(earliestBeginDate)"
                 )
             } catch {
@@ -522,7 +539,7 @@ extension MangaManager {
         if nextUpdateTime < Date.now {
             guard !AppSettings.flags.libraryRefreshInProgress.get() else { return }
             guard !isBlockedByNoWifi(skipReachabilityCheck: false) else {
-                BGTaskScheduler.logger.info(
+                BGTaskScheduler.logger.notice(
                     "Deferring overdue library refresh because Wi-Fi is required and unavailable"
                 )
                 scheduleDeferredLibraryRefresh()
@@ -545,7 +562,7 @@ extension MangaManager {
 
     func backgroundRefreshLibrary(category: String? = nil, skipReachabilityCheck: Bool = false) async {
         guard !isBlockedByNoWifi(skipReachabilityCheck: skipReachabilityCheck) else {
-            BGTaskScheduler.logger.info(
+            BGTaskScheduler.logger.notice(
                 "Skipping library refresh because Wi-Fi is required and unavailable"
             )
             scheduleDeferredLibraryRefresh()
@@ -574,6 +591,8 @@ extension MangaManager {
 
             let isForeground = await MainActor.run { UIApplication.shared.applicationState == .active }
             if isForeground {
+                let token = UUID()
+                continuedRefreshSubmitToken = token
                 isSubmittingContinuedRefresh = true
                 let request = BGContinuedProcessingTaskRequest(
                     identifier: Self.continuedTaskIdentifier,
@@ -581,16 +600,25 @@ extension MangaManager {
                     subtitle: NSLocalizedString("PROCESSING_ENTRIES")
                 )
                 request.strategy = .fail
-                BGTaskScheduler.logger.info(
+                BGTaskScheduler.logger.notice(
                     "Submitting BGContinuedProcessingTaskRequest id=\(Self.continuedTaskIdentifier, privacy: .public)"
                 )
                 do {
                     try await BGTaskScheduler.shared.submit(request: request)
-                    BGTaskScheduler.logger.info(
+                    BGTaskScheduler.logger.notice(
                         "Submitted BGContinuedProcessingTaskRequest id=\(Self.continuedTaskIdentifier, privacy: .public)"
                     )
+                    Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        await self?.handleContinuedRefreshSubmitTimeout(
+                            token: token,
+                            category: category,
+                            skipReachabilityCheck: skipReachabilityCheck
+                        )
+                    }
                     return
                 } catch {
+                    continuedRefreshSubmitToken = nil
                     isSubmittingContinuedRefresh = false
                     BGTaskScheduler.logSubmissionError(
                         error,
@@ -604,6 +632,23 @@ extension MangaManager {
 #endif
 
         await refreshLibrary(category: category, skipReachabilityCheck: skipReachabilityCheck)
+    }
+
+    private func handleContinuedRefreshSubmitTimeout(
+        token: UUID,
+        category: String?,
+        skipReachabilityCheck: Bool
+    ) async {
+        guard continuedRefreshSubmitToken == token, isSubmittingContinuedRefresh else { return }
+        continuedRefreshSubmitToken = nil
+        isSubmittingContinuedRefresh = false
+        BGTaskScheduler.logger.warning(
+            "Timed out waiting for BGContinuedProcessingTask launch id=\(Self.continuedTaskIdentifier, privacy: .public)"
+        )
+        let isForeground = await MainActor.run { UIApplication.shared.applicationState == .active }
+        if isForeground {
+            await refreshLibrary(category: category, skipReachabilityCheck: skipReachabilityCheck)
+        }
     }
 
     /// Refresh manga objects in library.
@@ -629,6 +674,7 @@ extension MangaManager {
         bgTask: BGTask?,
         progressTask: ProgressReporting?
     ) async -> LibraryRefreshStatus {
+        continuedRefreshSubmitToken = nil
         isSubmittingContinuedRefresh = false
 
         if let progressTask {
@@ -650,7 +696,7 @@ extension MangaManager {
         let cancellationFlag = BackgroundCancellationFlag()
         libraryRefreshCancellation = cancellationFlag
         AppSettings.flags.libraryRefreshInProgress.set(true)
-        let deferAutoDownloadStart = bgTask is BGProcessingTask
+        let deferAutoDownloadStart = bgTask != nil
 
         let task = Task<LibraryRefreshOutcome, Never> {
             await doLibraryRefresh(
@@ -692,8 +738,11 @@ extension MangaManager {
             return outcome.status
         }
 
-        // wait 0.5s for final progress animation to complete
-        try? await Task.sleep(nanoseconds: 500_000_000)
+        let isActiveBeforeHide = await MainActor.run { UIApplication.shared.applicationState == .active }
+        if isActiveBeforeHide {
+            // wait 0.5s for final progress animation to complete
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
         await tabController?.hideAccessoryView()
 
         guard !cancellationFlag.isCancelled else {
@@ -705,13 +754,13 @@ extension MangaManager {
 
         if outcome.queuedAutoDownloads {
             let appState = await MainActor.run { UIApplication.shared.applicationState }
-            if appState != .background {
+            if appState == .active {
                 activeBackgroundProgressTask = nil
                 if bgTask == nil {
                     await DownloadManager.shared.startQueuedDownloadsIfNeeded()
                 }
             } else if let bgTask {
-                BGTaskScheduler.logger.info(
+                BGTaskScheduler.logger.notice(
                     "Running queued auto-downloads inside active refresh BGTask id=\(bgTask.identifier, privacy: .public)"
                 )
                 let downloadsCompleted = await DownloadManager.shared.runQueuedDownloads(for: progressTask)
@@ -720,7 +769,7 @@ extension MangaManager {
                     return .cancelled
                 }
             } else {
-                BGTaskScheduler.logger.info("Auto-downloads queued in background; will start on next foreground activation")
+                BGTaskScheduler.logger.notice("Auto-downloads queued in background; will start on next foreground activation")
                 activeBackgroundProgressTask = nil
             }
         } else {
@@ -888,15 +937,89 @@ extension MangaManager {
         var completed = 0
         reportBackgroundRefreshProgress(completed: 0, total: max(1, total))
 
-        let isBackground = await UIApplication.shared.applicationState != .active
-        let notificationsEnabled = isBackground && NotificationManager.shared.isEnabled()
-        let autoDownloadEnabled = AppSettings.downloads.autoDownload.get()
-        let checkAllRead = autoDownloadEnabled && AppSettings.downloads.autoDownloadConditions.get().contains("allRead")
-        var pendingNotifications: [NotificationManager.NewChaptersSummary] = []
-        var queuedAutoDownloads = false
+        struct RefreshTarget: Sendable {
+            let manga: AidokuRunner.Manga
+            let sourceId: String
+            let mangaId: MangaIdentifier
+            let title: String?
+            let hashValue: Int
+        }
 
+        let targets = filteredManga.map {
+            RefreshTarget(
+                manga: $0.toNew(),
+                sourceId: $0.sourceId,
+                mangaId: $0.identifier,
+                title: $0.title,
+                hashValue: $0.hashValue
+            )
+        }
+
+        var fetchedUpdates: [FetchedMangaUpdate] = []
+        fetchedUpdates.reserveCapacity(targets.count)
         var newDetails: [Int: AidokuRunner.Manga] = [:]
         let progress = Progress(totalUnitCount: Int64(total))
+
+        await withTaskGroup(of: (RefreshTarget, AidokuRunner.Manga?).self) { group in
+            var nextIndex = 0
+            let initialBatch = min(Self.maxConcurrentLibraryUpdateTasks, targets.count)
+
+            for _ in 0..<initialBatch {
+                guard !cancellationFlag.isCancelled else { break }
+                let target = targets[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    guard !cancellationFlag.isCancelled else { return (target, nil) }
+                    let newManga = try? await SourceManager.shared.source(for: target.sourceId)?
+                        .getMangaUpdate(manga: target.manga, needsDetails: updateMetadata, needsChapters: true)
+                    return (target, newManga)
+                }
+            }
+
+            for await (target, newManga) in group {
+                guard !cancellationFlag.isCancelled else {
+                    group.cancelAll()
+                    break
+                }
+
+                if let newManga {
+                    if updateMetadata {
+                        newDetails[target.hashValue] = newManga
+                    }
+                    fetchedUpdates.append(.init(
+                        mangaId: target.mangaId,
+                        mangaTitle: target.title,
+                        mangaHashValue: target.hashValue,
+                        newManga: newManga
+                    ))
+                }
+
+                completed += 1
+                progress.completedUnitCount = Int64(completed)
+                let reportedCompleted = total > 1 ? min(completed, total - 1) : 0
+                reportBackgroundRefreshProgress(completed: reportedCompleted, total: total)
+                updateLibraryRefreshProgress(progress)
+
+                if nextIndex < targets.count, !cancellationFlag.isCancelled {
+                    let nextTarget = targets[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        guard !cancellationFlag.isCancelled else { return (nextTarget, nil) }
+                        let newManga = try? await SourceManager.shared.source(for: nextTarget.sourceId)?
+                            .getMangaUpdate(manga: nextTarget.manga, needsDetails: updateMetadata, needsChapters: true)
+                        return (nextTarget, newManga)
+                    }
+                }
+            }
+        }
+
+        guard !cancellationFlag.isCancelled else {
+            return .init(status: .cancelled, queuedAutoDownloads: false)
+        }
+
+        let notificationsEnabled = NotificationManager.shared.isEnabled()
+        let autoDownloadEnabled = AppSettings.downloads.autoDownload.get()
+        let checkAllRead = autoDownloadEnabled && AppSettings.downloads.autoDownloadConditions.get().contains("allRead")
 
         let updateOptions = MangaRefreshUpdateOptions(
             updateMetadata: updateMetadata,
@@ -905,70 +1028,40 @@ extension MangaManager {
             cancellationFlag: cancellationFlag
         )
 
-        for manga in filteredManga {
+        let batchResult = await applyLibraryMangaUpdates(
+            fetchedUpdates,
+            options: updateOptions
+        )
+
+        guard !cancellationFlag.isCancelled else {
+            return .init(status: .cancelled, queuedAutoDownloads: false)
+        }
+
+        var queuedAutoDownloads = false
+        for entry in batchResult.queuedAutoDownloads {
             guard !cancellationFlag.isCancelled else {
                 return .init(status: .cancelled, queuedAutoDownloads: queuedAutoDownloads)
             }
-
-            guard
-                let newManga = try? await SourceManager.shared.source(for: manga.sourceId)?
-                    .getMangaUpdate(manga: manga.toNew(), needsDetails: updateMetadata, needsChapters: true)
-            else {
-                guard !cancellationFlag.isCancelled else {
-                    return .init(status: .cancelled, queuedAutoDownloads: queuedAutoDownloads)
-                }
-                completed += 1
-                progress.completedUnitCount = Int64(completed)
-                reportBackgroundRefreshProgress(completed: completed, total: total)
-                updateLibraryRefreshProgress(progress)
-                continue
-            }
-
-            guard !cancellationFlag.isCancelled else {
-                return .init(status: .cancelled, queuedAutoDownloads: queuedAutoDownloads)
-            }
-
-            if updateMetadata {
-                newDetails[manga.hashValue] = newManga
-            }
-
-            let updateResult = await applyLibraryMangaUpdate(
-                mangaId: manga.identifier,
-                mangaTitle: manga.title,
-                newManga: newManga,
-                options: updateOptions
+            let didQueue = await DownloadManager.shared.autoDownload(
+                manga: entry.manga,
+                newChapters: entry.newChapters,
+                allExistingChaptersRead: entry.allExistingChaptersRead,
+                autoStart: !deferAutoDownloadStart
             )
+            queuedAutoDownloads = queuedAutoDownloads || didQueue
+        }
 
-            guard !cancellationFlag.isCancelled else {
-                return .init(status: .cancelled, queuedAutoDownloads: queuedAutoDownloads)
-            }
-
-            if notificationsEnabled, let summary = updateResult.summary {
-                pendingNotifications.append(summary)
-            }
-
-            if autoDownloadEnabled, !updateResult.newChapters.isEmpty, let downloadManga = updateResult.manga {
-                let didQueue = await DownloadManager.shared.autoDownload(
-                    manga: downloadManga,
-                    newChapters: updateResult.newChapters,
-                    allExistingChaptersRead: updateResult.allExistingChaptersRead,
-                    autoStart: !deferAutoDownloadStart
-                )
-                queuedAutoDownloads = queuedAutoDownloads || didQueue
-            }
-
-            completed += 1
-            progress.completedUnitCount = Int64(completed)
-            reportBackgroundRefreshProgress(completed: completed, total: total)
-            updateLibraryRefreshProgress(progress)
+        if !queuedAutoDownloads {
+            reportBackgroundRefreshProgress(completed: total, total: total)
         }
 
         guard !cancellationFlag.isCancelled else {
             return .init(status: .cancelled, queuedAutoDownloads: queuedAutoDownloads)
         }
 
-        if notificationsEnabled, !pendingNotifications.isEmpty {
-            await NotificationManager.shared.notifyNewChapters(pendingNotifications)
+        let isBackground = await MainActor.run { UIApplication.shared.applicationState != .active }
+        if isBackground, notificationsEnabled, !batchResult.summaries.isEmpty {
+            await NotificationManager.shared.notifyNewChapters(batchResult.summaries)
         }
 
         if updateMetadata {
@@ -982,81 +1075,109 @@ extension MangaManager {
         return .init(status: .completed, queuedAutoDownloads: queuedAutoDownloads)
     }
 
-    private func applyLibraryMangaUpdate(
-        mangaId: MangaIdentifier,
-        mangaTitle: String?,
-        newManga: AidokuRunner.Manga,
+    private func applyLibraryMangaUpdates(
+        _ updates: [FetchedMangaUpdate],
         options: MangaRefreshUpdateOptions
-    ) async -> MangaRefreshUpdateResult {
-        await CoreDataManager.shared.container.performBackgroundTask { context -> MangaRefreshUpdateResult in
-            guard !options.cancellationFlag.isCancelled else { return .empty }
-            guard
-                let libraryObject = CoreDataManager.shared.getLibraryManga(
-                    mangaId: mangaId,
-                    context: context
-                ),
-                let mangaObject = libraryObject.manga
-            else {
-                return .empty
-            }
+    ) async -> BatchRefreshUpdateResult {
+        guard !updates.isEmpty, !options.cancellationFlag.isCancelled else {
+            return .empty
+        }
 
-            // update details
-            if options.updateMetadata {
-                mangaObject.load(from: newManga)
-            }
+        return await CoreDataManager.shared.container.performBackgroundTask { context -> BatchRefreshUpdateResult in
+            var summaries: [NotificationManager.NewChaptersSummary] = []
+            var queuedAutoDownloads: [QueuedAutoDownload] = []
 
-            // update chapters
-            guard let chapters = newManga.chapters, !chapters.isEmpty else {
-                return .empty
-            }
-
-            // check read status before inserting new chapters so newly added chapters aren't counted as unread
-            let normalizedScanlators = mangaObject.scanlatorFilter?.isEmpty == false ? mangaObject.scanlatorFilter : nil
-            let allExistingChaptersRead = options.checkAllRead
-                && CoreDataManager.shared.unreadCount(
-                    mangaId: mangaId,
-                    lang: mangaObject.langFilter,
-                    scanlators: normalizedScanlators,
-                    context: context
-                ) == 0
-                && CoreDataManager.shared.readCount(
-                    mangaId: mangaId,
-                    lang: mangaObject.langFilter,
-                    scanlators: normalizedScanlators,
-                    context: context
-                ) > 0
-
-            let newChapters = CoreDataManager.shared.setChapters(
-                chapters,
-                mangaId: mangaId,
-                context: context
-            )
-            var notifiableCount = 0
-            var chaptersToAutoDownload: [AidokuRunner.Chapter] = []
-            if !newChapters.isEmpty {
-                // add manga updates
-                let scanlatorFilter = mangaObject.scanlatorFilter ?? []
-                for chapter in newChapters
-                where
-                    (mangaObject.langFilter != nil ? chapter.lang == mangaObject.langFilter : true)
-                    && (!scanlatorFilter.isEmpty ? scanlatorFilter.contains(chapter.scanlator ?? "") : true)
-                {
-                    CoreDataManager.shared.createMangaUpdate(
-                        mangaId: mangaId,
-                        chapterObject: chapter,
+            for update in updates {
+                guard !options.cancellationFlag.isCancelled else { return .empty }
+                guard
+                    let libraryObject = CoreDataManager.shared.getLibraryManga(
+                        mangaId: update.mangaId,
                         context: context
-                    )
-                    notifiableCount += 1
-                    if options.autoDownloadEnabled && !chapter.locked && chapter.history?.completed != true {
-                        chaptersToAutoDownload.append(chapter.toNewChapter())
-                    }
+                    ),
+                    let mangaObject = libraryObject.manga
+                else {
+                    continue
                 }
-                libraryObject.lastChapter = chapters.compactMap { $0.dateUploaded }.max()
-                libraryObject.lastUpdatedChapters = Date.now
-            }
 
-            if options.updateMetadata || !newChapters.isEmpty {
-                libraryObject.lastUpdated = Date.now
+                // update details
+                var metadataChanged = false
+                if options.updateMetadata {
+                    mangaObject.load(from: update.newManga)
+                    metadataChanged = mangaObject.hasChanges
+                }
+
+                // update chapters
+                guard let chapters = update.newManga.chapters, !chapters.isEmpty else {
+                    if metadataChanged {
+                        libraryObject.lastUpdated = Date.now
+                    }
+                    continue
+                }
+
+                // check read status before inserting new chapters so newly added chapters aren't counted as unread
+                let normalizedScanlators = mangaObject.scanlatorFilter?.isEmpty == false ? mangaObject.scanlatorFilter : nil
+                let allExistingChaptersRead = options.checkAllRead
+                    && CoreDataManager.shared.unreadCount(
+                        mangaId: update.mangaId,
+                        lang: mangaObject.langFilter,
+                        scanlators: normalizedScanlators,
+                        context: context
+                    ) == 0
+                    && CoreDataManager.shared.readCount(
+                        mangaId: update.mangaId,
+                        lang: mangaObject.langFilter,
+                        scanlators: normalizedScanlators,
+                        context: context
+                    ) > 0
+
+                let newChapters = CoreDataManager.shared.setChapters(
+                    chapters,
+                    mangaId: update.mangaId,
+                    context: context
+                )
+                var notifiableCount = 0
+                var chaptersToAutoDownload: [AidokuRunner.Chapter] = []
+                if !newChapters.isEmpty {
+                    // add manga updates
+                    let scanlatorFilter = mangaObject.scanlatorFilter ?? []
+                    for chapter in newChapters
+                    where
+                        (mangaObject.langFilter != nil ? chapter.lang == mangaObject.langFilter : true)
+                        && (!scanlatorFilter.isEmpty ? scanlatorFilter.contains(chapter.scanlator ?? "") : true)
+                    {
+                        CoreDataManager.shared.createMangaUpdate(
+                            mangaId: update.mangaId,
+                            chapterObject: chapter,
+                            context: context
+                        )
+                        notifiableCount += 1
+                        if options.autoDownloadEnabled && !chapter.locked && chapter.history?.completed != true {
+                            chaptersToAutoDownload.append(chapter.toNewChapter())
+                        }
+                    }
+                    libraryObject.lastChapter = chapters.compactMap { $0.dateUploaded }.max()
+                    libraryObject.lastUpdatedChapters = Date.now
+                }
+
+                if metadataChanged || !newChapters.isEmpty {
+                    libraryObject.lastUpdated = Date.now
+                }
+
+                if notifiableCount > 0 {
+                    summaries.append(NotificationManager.NewChaptersSummary(
+                        mangaIdentifier: update.mangaId,
+                        mangaTitle: mangaObject.title.isEmpty ? (update.mangaTitle ?? "") : mangaObject.title,
+                        chapterCount: notifiableCount
+                    ))
+                }
+
+                if !chaptersToAutoDownload.isEmpty {
+                    queuedAutoDownloads.append(QueuedAutoDownload(
+                        manga: mangaObject.toNewManga(),
+                        newChapters: chaptersToAutoDownload,
+                        allExistingChaptersRead: allExistingChaptersRead
+                    ))
+                }
             }
 
             guard !options.cancellationFlag.isCancelled else { return .empty }
@@ -1064,20 +1185,9 @@ extension MangaManager {
                 try? context.save()
             }
 
-            let summary: NotificationManager.NewChaptersSummary? = if notifiableCount > 0 {
-                NotificationManager.NewChaptersSummary(
-                    mangaIdentifier: mangaId,
-                    mangaTitle: mangaObject.title.isEmpty ? (mangaTitle ?? "") : mangaObject.title,
-                    chapterCount: notifiableCount
-                )
-            } else {
-                nil
-            }
-            return MangaRefreshUpdateResult(
-                summary: summary,
-                manga: chaptersToAutoDownload.isEmpty ? nil : mangaObject.toNewManga(),
-                newChapters: chaptersToAutoDownload,
-                allExistingChaptersRead: allExistingChaptersRead
+            return BatchRefreshUpdateResult(
+                summaries: summaries,
+                queuedAutoDownloads: queuedAutoDownloads
             )
         }
     }

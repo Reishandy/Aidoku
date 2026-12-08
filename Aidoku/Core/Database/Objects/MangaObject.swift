@@ -60,49 +60,81 @@ public class MangaObject: NSManagedObject {
 
     func load(from manga: AidokuRunner.Manga, sourceId: String? = nil, override: Bool = false) {
         let editedKeys = EditedKeys(rawValue: editedKeys)
-        id = manga.key
-        self.sourceId = sourceId ?? manga.sourceKey
-        if override || !editedKeys.contains(.title) {
+        if id != manga.key {
+            id = manga.key
+        }
+        let newSourceId = sourceId ?? manga.sourceKey
+        if self.sourceId != newSourceId {
+            self.sourceId = newSourceId
+        }
+        if override || !editedKeys.contains(.title), title != manga.title {
             title = manga.title
         }
         if override || !editedKeys.contains(.authors) {
-            author = manga.authors.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }
+            let newAuthor = manga.authors.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }
+            if author != newAuthor {
+                author = newAuthor
+            }
         }
         if override || !editedKeys.contains(.artists) {
-            artist = manga.artists.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }
+            let newArtist = manga.artists.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }
+            if artist != newArtist {
+                artist = newArtist
+            }
         }
-        if override || !editedKeys.contains(.description) {
+        if override || !editedKeys.contains(.description), desc != manga.description {
             desc = manga.description
         }
         if override || !editedKeys.contains(.tags) {
-            tags = manga.tags ?? []
+            let newTags = manga.tags ?? []
+            if (tags ?? []) != newTags {
+                tags = newTags
+            }
         }
-        if override || !editedKeys.contains(.cover) {
+        if override || !editedKeys.contains(.cover), cover != manga.cover {
             cover = manga.cover
         }
         if override || !editedKeys.contains(.url) {
-            url = manga.url?.absoluteString
+            let newUrl = manga.url?.absoluteString
+            if url != newUrl {
+                url = newUrl
+            }
         }
         if override || !editedKeys.contains(.status) {
-            status = Int16(manga.status.rawValue)
+            let newStatus = Int16(manga.status.rawValue)
+            if status != newStatus {
+                status = newStatus
+            }
         }
         if override || !editedKeys.contains(.contentRating) {
             let contentRating = manga.contentRating.rawValue
-            nsfw = Int16(contentRating > 0 ? contentRating - 1 : 0)
+            let newNsfw = Int16(contentRating > 0 ? contentRating - 1 : 0)
+            if nsfw != newNsfw {
+                nsfw = newNsfw
+            }
         }
         if override || !editedKeys.contains(.viewer) {
-            viewer = switch manga.viewer {
+            let newViewer: Int16 = switch manga.viewer {
                 case .unknown: 0
                 case .rightToLeft: 1
                 case .leftToRight: 2
                 case .vertical: 3
                 case .webtoon: 4
             }
+            if viewer != newViewer {
+                viewer = newViewer
+            }
         }
         if override || !editedKeys.contains(.neverUpdate) {
-            neverUpdate = manga.updateStrategy == .never
+            let newNeverUpdate = manga.updateStrategy == .never
+            if neverUpdate != newNeverUpdate {
+                neverUpdate = newNeverUpdate
+            }
         }
-        nextUpdateTime = manga.nextUpdateTime.flatMap { Date(timeIntervalSince1970: TimeInterval($0)) }
+        let newNextUpdateTime = manga.nextUpdateTime.flatMap { Date(timeIntervalSince1970: TimeInterval($0)) }
+        if nextUpdateTime != newNextUpdateTime {
+            nextUpdateTime = newNextUpdateTime
+        }
     }
 
     func toManga() -> Manga {

@@ -64,6 +64,7 @@ actor CloudflareHandler: NSObject {
         case timedOut
         case canceled
         case solveFailed
+        case backgroundUnavailable
     }
 
     nonisolated func shouldHandle(response: HTTPURLResponse, data: Data) -> Bool {
@@ -113,21 +114,32 @@ extension CloudflareHandler {
     private func completeChallenge(for request: URLRequest) async throws {
         shouldTimeout = true
 
+        let isActive = await MainActor.run { UIApplication.shared.applicationState == .active }
+        guard isActive else { throw HandleError.backgroundUnavailable }
+
         guard await addWebView(for: request) else { throw HandleError.missingParentView }
 
         _ = await webView.load(request)
 
-        try await withCheckedThrowingContinuation { continuation in
-            self.finishContinuation = continuation
+        try Task.checkCancellation()
 
-            // timeout after 12s if bypass doesn't work
-            timeoutTask = Task {
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
-                guard !Task.isCancelled else { return }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.finishContinuation = continuation
 
-                if self.shouldTimeout, finishContinuation != nil {
-                    self.finishChallenge(with: .failure(HandleError.timedOut))
+                // timeout after 12s if bypass doesn't work
+                timeoutTask = Task {
+                    try? await Task.sleep(nanoseconds: 12_000_000_000)
+                    guard !Task.isCancelled else { return }
+
+                    if self.shouldTimeout, self.finishContinuation != nil {
+                        self.finishChallenge(with: .failure(HandleError.timedOut))
+                    }
                 }
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.finishChallenge(with: .failure(CancellationError()))
             }
         }
     }
@@ -341,6 +353,11 @@ extension CloudflareHandler {
     @MainActor
     private func showPopup(for request: URLRequest) async {
         guard !popupShown else { return }
+
+        guard UIApplication.shared.applicationState == .active else {
+            await self.finishChallenge(with: .failure(HandleError.backgroundUnavailable))
+            return
+        }
 
         // don't timeout while popup is shown
         await disableTimeout()

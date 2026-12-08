@@ -44,16 +44,18 @@ public class ChapterObject: NSManagedObject {
         if lang != newLang {
             lang = newLang
         }
-        let newChapter = chapter.chapterNumber != nil ? NSNumber(value: chapter.chapterNumber ?? -1) : nil
-        if self.chapter != newChapter {
+        let newChapter = chapter.chapterNumber.map { NSNumber(value: $0) }
+        if self.chapter?.floatValue != newChapter?.floatValue {
             self.chapter = newChapter
         }
-        let newVolume = chapter.volumeNumber != nil ? NSNumber(value: chapter.volumeNumber ?? -1) : nil
-        if volume != newVolume {
+        let newVolume = chapter.volumeNumber.map { NSNumber(value: $0) }
+        if volume?.floatValue != newVolume?.floatValue {
             volume = newVolume
         }
-        if dateUploaded != chapter.dateUploaded {
-            dateUploaded = chapter.dateUploaded
+        if let newDate = chapter.dateUploaded {
+            if dateUploaded == nil || abs(dateUploaded!.timeIntervalSince(newDate)) >= 86_400 {
+                dateUploaded = newDate
+            }
         }
         if thumbnail != chapter.thumbnail {
             thumbnail = chapter.thumbnail

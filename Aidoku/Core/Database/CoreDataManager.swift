@@ -7,6 +7,7 @@
 
 import Combine
 import CoreData
+import UIKit
 
 final class CoreDataManager: @unchecked Sendable {
     static let shared = CoreDataManager()
@@ -35,6 +36,13 @@ final class CoreDataManager: @unchecked Sendable {
     private var didLoadHistoryToken = false
     private var lastHistoryPurge: Date?
     private var usesCloudKitMirroring: Bool
+
+    private let backgroundStateLock = NSLock()
+    private var isAppInBackground = false
+
+    private let remoteChangeLock = NSLock()
+    private var remoteChangePending = false
+    private var remoteChangeRunning = false
 
     private static let historyTokenUrl = FileManager.default.applicationSupportDirectory
         .appendingPathComponent("historyToken.data")
@@ -71,6 +79,18 @@ final class CoreDataManager: @unchecked Sendable {
                 Task { @MainActor in
                     self?.updateCloudConfiguration()
                 }
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in
+                self?.setAppInBackground(true)
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
+            .sink { [weak self] _ in
+                self?.setAppInBackground(false)
             }
             .store(in: &cancellables)
     }
@@ -209,85 +229,143 @@ final class CoreDataManager: @unchecked Sendable {
 }
 
 extension CoreDataManager {
+    private func setAppInBackground(_ inBackground: Bool) {
+        backgroundStateLock.lock()
+        isAppInBackground = inBackground
+        backgroundStateLock.unlock()
+    }
+
+    private func isInBackground() -> Bool {
+        backgroundStateLock.lock()
+        defer { backgroundStateLock.unlock() }
+        return isAppInBackground
+    }
+
+    private func cloudPersistentStore() -> NSPersistentStore? {
+        container.persistentStoreCoordinator.persistentStores.first {
+            $0.configurationName == "Cloud"
+        }
+    }
+
     func storeRemoteChange() {
+        remoteChangeLock.lock()
+        if remoteChangeRunning {
+            remoteChangePending = true
+            remoteChangeLock.unlock()
+            return
+        }
+        remoteChangeRunning = true
+        remoteChangeLock.unlock()
+
         remoteHistoryQueue.addOperation { [weak self] in
             guard let self else { return }
-            guard self.usesCloudKitMirroring else {
-                self.purgeHistory(before: Date())
-                return
+            defer {
+                self.remoteChangeLock.lock()
+                self.remoteChangeRunning = false
+                self.remoteChangeLock.unlock()
             }
-            let context = self.container.newBackgroundContext()
-            context.mergePolicy = NSMergePolicy(merge: .mergeByPropertyObjectTrumpMergePolicyType)
-            context.performAndWait {
-                let historyFetchRequest = NSPersistentHistoryTransaction.fetchRequest!
-                let request: NSPersistentHistoryChangeRequest
-                if let token = self.historyToken() {
-                    request = .fetchHistory(after: token)
-                } else {
-                    request = .fetchHistory(after: Date().addingTimeInterval(-Self.historyColdStartWindow))
+
+            while true {
+                self.remoteChangeLock.lock()
+                self.remoteChangePending = false
+                self.remoteChangeLock.unlock()
+
+                self.processRemoteChangeOnce()
+
+                self.remoteChangeLock.lock()
+                let hasMore = self.remoteChangePending
+                self.remoteChangeLock.unlock()
+                if !hasMore {
+                    break
                 }
-                request.fetchRequest = historyFetchRequest
+            }
+        }
+    }
 
-                var result = (try? context.execute(request)) as? NSPersistentHistoryResult
-                if result == nil && self.historyToken() != nil {
-                    self.clearHistoryToken()
-                    let fallback = NSPersistentHistoryChangeRequest.fetchHistory(
-                        after: Date().addingTimeInterval(-Self.historyColdStartWindow)
-                    )
-                    fallback.fetchRequest = historyFetchRequest
-                    result = (try? context.execute(fallback)) as? NSPersistentHistoryResult
-                }
-                guard
-                    let transactions = result?.result as? [NSPersistentHistoryTransaction],
-                    !transactions.isEmpty
-                else { return }
+    private func processRemoteChangeOnce() {
+        guard usesCloudKitMirroring else {
+            if !isInBackground() {
+                purgeHistory(before: Date())
+            }
+            return
+        }
+        guard let cloudStore = cloudPersistentStore() else { return }
 
-                var newObjectIds = [NSManagedObjectID]()
-                var shouldUpdateLibrary = false
-                var shouldUpdateHistory = false
-                let entityNames = [
-                    CategoryObject.entity().name,
-                    ChapterObject.entity().name,
-                    HistoryObject.entity().name,
-                    LibraryMangaObject.entity().name,
-                    MangaObject.entity().name,
-                    TrackObject.entity().name
-                ]
+        let context = container.newBackgroundContext()
+        context.mergePolicy = NSMergePolicy(merge: .mergeByPropertyObjectTrumpMergePolicyType)
+        context.performAndWait {
+            let historyFetchRequest = NSPersistentHistoryTransaction.fetchRequest!
+            let request: NSPersistentHistoryChangeRequest
+            if let token = self.historyToken() {
+                request = .fetchHistory(after: token)
+            } else {
+                request = .fetchHistory(after: Date().addingTimeInterval(-Self.historyColdStartWindow))
+            }
+            request.fetchRequest = historyFetchRequest
+            request.affectedStores = [cloudStore]
 
+            var result = (try? context.execute(request)) as? NSPersistentHistoryResult
+            if result == nil && self.historyToken() != nil {
+                self.clearHistoryToken()
+                let fallback = NSPersistentHistoryChangeRequest.fetchHistory(
+                    after: Date().addingTimeInterval(-Self.historyColdStartWindow)
+                )
+                fallback.fetchRequest = historyFetchRequest
+                fallback.affectedStores = [cloudStore]
+                result = (try? context.execute(fallback)) as? NSPersistentHistoryResult
+            }
+            guard
+                let transactions = result?.result as? [NSPersistentHistoryTransaction],
+                !transactions.isEmpty
+            else { return }
+
+            var newObjectIds = [NSManagedObjectID]()
+            var shouldUpdateLibrary = false
+            var shouldUpdateHistory = false
+            let entityNames = [
+                CategoryObject.entity().name,
+                ChapterObject.entity().name,
+                HistoryObject.entity().name,
+                LibraryMangaObject.entity().name,
+                MangaObject.entity().name,
+                TrackObject.entity().name
+            ]
+
+            for
+                transaction in transactions
+                where transaction.changes != nil && transaction.author == "NSCloudKitMirroringDelegate.import"
+            {
                 for
-                    transaction in transactions
-                    where transaction.changes != nil && transaction.author == "NSCloudKitMirroringDelegate.import"
+                    change in transaction.changes!
+                    where entityNames.contains(change.changedObjectID.entity.name)
                 {
-                    for
-                        change in transaction.changes!
-                        where entityNames.contains(change.changedObjectID.entity.name)
-                    {
-                        shouldUpdateLibrary = true
-                        if change.changedObjectID.entity.name == HistoryObject.entity().name {
-                            shouldUpdateHistory = true
-                        }
-                        if change.changeType == .insert {
-                            newObjectIds.append(change.changedObjectID)
-                        }
+                    shouldUpdateLibrary = true
+                    if change.changedObjectID.entity.name == HistoryObject.entity().name {
+                        shouldUpdateHistory = true
                     }
-                }
-
-                if !newObjectIds.isEmpty {
-                    self.deduplicate(objectIds: newObjectIds)
-                }
-
-                self.setHistoryToken(transactions.last!.token)
-
-                if shouldUpdateLibrary {
-                    Task { @MainActor [shouldUpdateHistory] in
-                        NotificationCenter.default.post(name: .updateLibrary, object: nil)
-                        if shouldUpdateHistory {
-                            NotificationCenter.default.post(name: .updateHistory, object: nil)
-                        }
+                    if change.changeType == .insert {
+                        newObjectIds.append(change.changedObjectID)
                     }
                 }
             }
-            self.purgeHistory(before: Date().addingTimeInterval(-Self.historyRetention))
+
+            if !newObjectIds.isEmpty {
+                self.deduplicate(objectIds: newObjectIds)
+            }
+
+            self.setHistoryToken(transactions.last!.token)
+
+            if shouldUpdateLibrary {
+                Task { @MainActor [shouldUpdateHistory] in
+                    NotificationCenter.default.post(name: .updateLibrary, object: nil)
+                    if shouldUpdateHistory {
+                        NotificationCenter.default.post(name: .updateHistory, object: nil)
+                    }
+                }
+            }
+        }
+        if !isInBackground() {
+            purgeHistory(before: Date().addingTimeInterval(-Self.historyRetention))
         }
     }
 
@@ -298,10 +376,14 @@ extension CoreDataManager {
         }
         lastHistoryPurge = now
 
+        guard let cloudStore = cloudPersistentStore() else { return }
+
         let context = container.newBackgroundContext()
         context.performAndWait {
             do {
-                try context.execute(NSPersistentHistoryChangeRequest.deleteHistory(before: date))
+                let deleteRequest = NSPersistentHistoryChangeRequest.deleteHistory(before: date)
+                deleteRequest.affectedStores = [cloudStore]
+                try context.execute(deleteRequest)
             } catch {
                 LogManager.logger.error("purgeHistory: \(error.localizedDescription)")
             }

@@ -22,6 +22,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     static let isSideloaded = Bundle.main.bundleIdentifier != canonicalID
 
     private var networkObserverId: UUID?
+    private var wifiLossPauseTask: Task<Void, Never>?
 
     private lazy var loadingAlert: UIAlertController = {
         let loadingAlert = UIAlertController(
@@ -212,6 +213,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             networkObserverId = await Reachability.shared.registerConnectionTypeObserver { connectionType in
                 switch connectionType {
                     case .wifi:
+                        self.wifiLossPauseTask?.cancel()
+                        self.wifiLossPauseTask = nil
                         if AppSettings.downloads.downloadOnlyOnWifi.get() {
                             Task {
                                 await DownloadManager.shared.resumeDownloads()
@@ -219,7 +222,16 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                         }
                     case .cellular, .none:
                         if AppSettings.downloads.downloadOnlyOnWifi.get() {
-                            Task {
+                            self.wifiLossPauseTask?.cancel()
+                            self.wifiLossPauseTask = Task {
+                                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                                guard
+                                    !Task.isCancelled,
+                                    AppSettings.downloads.downloadOnlyOnWifi.get(),
+                                    Reachability.getConnectionType() != .wifi
+                                else {
+                                    return
+                                }
                                 await DownloadManager.shared.pauseDownloads()
                             }
                         }

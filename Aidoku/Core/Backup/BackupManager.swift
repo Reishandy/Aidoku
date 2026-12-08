@@ -740,7 +740,7 @@ extension BackupManager {
             }
 
             let completionGuard = BGTaskCompletionGuard(task: task)
-            BGTaskScheduler.logger.info("Backup BGTask launched id=\(task.identifier, privacy: .public)")
+            BGTaskScheduler.logger.notice("Backup BGTask launched id=\(task.identifier, privacy: .public)")
 
             let backupTask = Task { @Sendable in
                 await self.createAutoBackup()
@@ -753,7 +753,7 @@ extension BackupManager {
                 completionGuard.complete(success: false, reason: "expired")
             }
         }
-        BGTaskScheduler.logger.info(
+        BGTaskScheduler.logger.notice(
             "Registered BGProcessingTask id=\(Self.backupTaskIdentifier, privacy: .public) success=\(registered)"
         )
 #endif
@@ -794,7 +794,7 @@ extension BackupManager {
             Task {
                 do {
                     try await BGTaskScheduler.shared.submit(request: request)
-                    BGTaskScheduler.logger.info(
+                    BGTaskScheduler.logger.notice(
                         "Scheduled BGProcessingTaskRequest id=\(Self.backupTaskIdentifier, privacy: .public) earliestBeginDate=\(nextUpdateTime)"
                     )
                 } catch {

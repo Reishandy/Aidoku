@@ -218,7 +218,10 @@ extension DownloadTask {
                 await self.download(from: source)
             } else {
                 // source not found, skip this download
-                downloads.removeFirst()
+                if !downloads.isEmpty {
+                    let removed = downloads.removeFirst()
+                    await delegate?.downloadCancelled(download: removed)
+                }
             }
         }
     }
@@ -254,15 +257,20 @@ extension DownloadTask {
 
         if pages.isEmpty {
             let language = download.chapter.language ?? source.languages.first
-            pages = ((try? await source.getPageList(
-                manga: download.manga,
-                chapter: download.chapter
-            )) ?? []).map {
-                $0.toOld(
-                    sourceId: source.key,
-                    chapterId: download.chapterIdentifier.chapterKey,
-                    language: language
-                )
+            do {
+                pages = try await source.getPageList(
+                    manga: download.manga,
+                    chapter: download.chapter
+                ).map {
+                    $0.toOld(
+                        sourceId: source.key,
+                        chapterId: download.chapterIdentifier.chapterKey,
+                        language: language
+                    )
+                }
+            } catch {
+                guard running && !Task.isCancelled && downloads.first == download else { return }
+                pages = []
             }
             guard running && !Task.isCancelled && downloads.first == download else { return }
             downloads[0].total = pages.count
@@ -315,33 +323,37 @@ extension DownloadTask {
         }
 
         if AppSettings.downloads.parallel.get() {
-            // download pages from the network concurrently
+            // download pages from the network concurrently using a sliding window
             await withTaskGroup(of: PageDownloadResult.self) { taskGroup in
                 let groupSize = max(1, min(source.config?.maximumParallelRequests ?? Self.maxConcurrentPageTasks, Self.maxConcurrentPageTasks))
-                for pageGroup in networkPages.chunked(into: groupSize) {
-                    guard running && !Task.isCancelled else { return }
-                    for page in pageGroup {
-                        taskGroup.addTask {
-                            await self.downloadPage(page, source: source, tmpDirectory: tmpDirectory)
+                var iterator = networkPages.makeIterator()
+                for _ in 0..<groupSize {
+                    guard running && !Task.isCancelled, let page = iterator.next() else { break }
+                    taskGroup.addTask {
+                        await self.downloadPage(page, source: source, tmpDirectory: tmpDirectory)
+                    }
+                }
+                for await result in taskGroup {
+                    guard running && !Task.isCancelled && tmpDirectory.exists else {
+                        // download was paused or cancelled, stop processing
+                        taskGroup.cancelAll()
+                        return
+                    }
+                    if let data = result.data, let path = result.targetPath {
+                        do {
+                            try data.write(to: path)
+                        } catch {
+                            LogManager.logger.error("Error writing downloaded image: \(error)")
                         }
                     }
-                    for await result in taskGroup {
-                        guard running && !Task.isCancelled && tmpDirectory.exists else {
-                            // download was paused or cancelled, stop processing
-                            taskGroup.cancelAll()
-                            return
+                    await self.incrementProgress(
+                        for: download.chapterIdentifier,
+                        failedPage: result.data == nil ? result.page.pageNumber : nil
+                    )
+                    if running && !Task.isCancelled, let nextPage = iterator.next() {
+                        taskGroup.addTask {
+                            await self.downloadPage(nextPage, source: source, tmpDirectory: tmpDirectory)
                         }
-                        if let data = result.data, let path = result.targetPath {
-                            do {
-                                try data.write(to: path)
-                            } catch {
-                                LogManager.logger.error("Error writing downloaded image: \(error)")
-                            }
-                        }
-                        await self.incrementProgress(
-                            for: download.chapterIdentifier,
-                            failedPage: result.data == nil ? result.page.pageNumber : nil
-                        )
                     }
                 }
             }
