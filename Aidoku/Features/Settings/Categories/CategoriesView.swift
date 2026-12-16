@@ -196,6 +196,11 @@ extension CategoriesView {
                     current.removeAll { $0 == title }
                     AppSettings.library.currentCategories.set(current)
                 }
+                var excludedDelete = AppSettings.downloads.excludedDeleteCategories.get()
+                if excludedDelete.contains(title) {
+                    excludedDelete.removeAll { $0 == title }
+                    AppSettings.downloads.excludedDeleteCategories.set(excludedDelete)
+                }
                 return true
             } catch {
                 LogManager.logger.error("CategoriesView.removeCategory(title: \(title)): \(error)")
@@ -223,6 +228,11 @@ extension CategoriesView {
                         if current.contains(title) {
                             current = current.map { $0 == title ? newTitle : $0 }
                             AppSettings.library.currentCategories.set(current)
+                        }
+                        var excludedDelete = AppSettings.downloads.excludedDeleteCategories.get()
+                        if excludedDelete.contains(title) {
+                            excludedDelete = excludedDelete.map { $0 == title ? newTitle : $0 }
+                            AppSettings.downloads.excludedDeleteCategories.set(excludedDelete)
                         }
                         return CoreDataManager.shared.getCategoryTitles(context: context)
                     } catch {

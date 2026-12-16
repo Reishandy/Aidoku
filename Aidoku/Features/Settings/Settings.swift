@@ -924,6 +924,12 @@ extension Settings {
                 value: .toggle(.init())
             ),
             .init(
+                key: AppSettings.downloads.excludedDeleteCategories.key,
+                title: NSLocalizedString("KEEP_DOWNLOADS_IN_CATEGORIES"),
+                requires: AppSettings.downloads.deleteDownloadAfterReading.key,
+                value: .custom
+            ),
+            .init(
                 key: AppSettings.downloads.compress.key,
                 title: NSLocalizedString("COMPRESS_DOWNLOADS"),
                 value: .toggle(.init())

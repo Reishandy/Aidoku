@@ -500,6 +500,7 @@
 "NEW_CHAPTERS_AVAILABLE" = "New Chapters Available";
 "X_SERIES_HAVE_NEW_CHAPTERS" = "%d series have new chapters";
 "DELETE_DOWNLOAD_AFTER_READING" = "Delete Download After Reading";
+"KEEP_DOWNLOADS_IN_CATEGORIES" = "Keep Downloads in Categories";
 "NEVER" = "Never";
 "EVERY_6_HOURS" = "Every 6 hours";
 "EVERY_12_HOURS" = "Every 12 hours";

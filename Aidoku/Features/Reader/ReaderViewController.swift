@@ -1186,9 +1186,25 @@ extension ReaderViewController: @MainActor ReaderHoldingDelegate {
             )
         }
 
-        if AppSettings.downloads.deleteDownloadAfterReading.get() {
+        if shouldDeleteDownloadAfterReading() {
             chaptersToRemoveDownload.append(chapter)
         }
+    }
+
+    private func shouldDeleteDownloadAfterReading() -> Bool {
+        guard AppSettings.downloads.deleteDownloadAfterReading.get() else { return false }
+        let excludedCategories = AppSettings.downloads.excludedDeleteCategories.get()
+        guard !excludedCategories.isEmpty else { return true }
+        let mangaCategories = CoreDataManager.shared.getCategories(
+            mangaId: manga.identifier,
+            context: CoreDataManager.shared.context
+        )
+        .compactMap { $0.title }
+        return AppSettings.downloads.shouldDeleteDownloadAfterReading(
+            deleteEnabled: true,
+            excludedCategories: excludedCategories,
+            mangaCategories: mangaCategories
+        )
     }
 
     private func configureBarToggleTapGestures() {

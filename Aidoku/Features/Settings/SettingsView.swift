@@ -380,6 +380,8 @@ extension SettingsView {
             CategoryMultiSelectSettingView(setting: setting, categories: $categoriesAndGroups, authToOpen: true)
         } else if setting.key == AppSettings.library.excludedUpdateCategories.key {
             CategoryMultiSelectSettingView(setting: setting, categories: $categoriesOnly, authToOpen: false)
+        } else if setting.key == AppSettings.downloads.excludedDeleteCategories.key {
+            CategoryMultiSelectSettingView(setting: setting, categories: $categoriesOnly, authToOpen: false)
         }
     }
 }
