@@ -132,7 +132,7 @@ class LibraryViewModel {
         }
     }
     var activeFilters: [LibraryFilter] {
-        if let currentCategory, let group = filterGroups.first(where: { $0.title == currentCategory }) {
+        if let group = activeFilterGroup {
             group.filters + self.filters
         } else {
             self.filters
@@ -141,20 +141,41 @@ class LibraryViewModel {
 
     var categories: [String] = []
     var filterGroups: [FilterGroup] = []
-    lazy var currentCategory: String? = AppSettings.library.currentCategory.get() {
+    lazy var currentCategories: [String] = {
+        let saved = AppSettings.library.currentCategories.get()
+        if !saved.isEmpty {
+            return saved
+        }
+        if let legacy = AppSettings.library.currentCategory.get() {
+            let migrated = [legacy]
+            AppSettings.library.currentCategories.set(migrated)
+            AppSettings.library.currentCategory.set(nil)
+            return migrated
+        }
+        return []
+    }() {
         didSet {
-            AppSettings.library.currentCategory.set(currentCategory)
+            AppSettings.library.currentCategories.set(currentCategories)
         }
     }
-    var isInRealCategory: Bool {
-        if let currentCategory, !currentCategory.isEmpty {
-            categories.contains(currentCategory)
-        } else {
-            false
-        }
+    var isAllSelected: Bool {
+        currentCategories.isEmpty
+    }
+    var selectedRealCategories: [String] {
+        currentCategories.filter { !$0.isEmpty && categories.contains($0) }
+    }
+    var singleRealCategory: String? {
+        currentCategories.count == 1 && !currentCategories[0].isEmpty && categories.contains(currentCategories[0])
+            ? currentCategories[0]
+            : nil
     }
     var isInUncategorizedCategory: Bool {
-        currentCategory?.isEmpty ?? false
+        currentCategories.contains("")
+    }
+    var activeFilterGroup: FilterGroup? {
+        currentCategories.count == 1
+            ? filterGroups.first(where: { $0.title == currentCategories[0] })
+            : nil
     }
     private(set) var actuallyEmpty = true
 
@@ -172,11 +193,11 @@ class LibraryViewModel {
 extension LibraryViewModel {
     func isCategoryLocked() -> Bool {
         guard AppSettings.library.lockLibrary.get() else { return false }
-        if let currentCategory, !currentCategory.isEmpty {
-            let lockedCategories = AppSettings.library.lockedCategories.get()
-            return lockedCategories.contains(currentCategory)
+        if currentCategories.isEmpty || currentCategories.contains("") {
+            return true
         }
-        return true
+        let lockedCategories = AppSettings.library.lockedCategories.get()
+        return currentCategories.contains(where: lockedCategories.contains)
     }
 
     func getPinType() -> PinType {
@@ -202,16 +223,20 @@ extension LibraryViewModel {
                 CoreDataManager.shared.getFilterGroups(context: context)
             )
         }
-        if !skipDataLoad {
-            let isInFilterGroup = filterGroups.contains(where: { $0.title == currentCategory })
-            let showUncategorized = AppSettings.library.showUncategorizedCategory.get()
-            if let currentCategory, (!categories.contains(currentCategory) && !isInFilterGroup) || (currentCategory.isEmpty && !showUncategorized) {
-                self.currentCategory = nil
-                await loadLibrary()
-            } else if isInFilterGroup {
-                // refresh filter group in case filters changed
-                await loadLibrary()
+        let showUncategorized = AppSettings.library.showUncategorizedCategory.get()
+        let sanitized = currentCategories.filter { entry in
+            if entry.isEmpty {
+                return showUncategorized
             }
+            return categories.contains(entry) || filterGroups.contains(where: { $0.title == entry })
+        }
+        let didChange = sanitized != currentCategories
+        if didChange {
+            currentCategories = sanitized
+        }
+        if !skipDataLoad && (didChange || activeFilterGroup != nil) {
+            // refresh filter group or cleaned up category selection
+            await loadLibrary()
         }
     }
 
@@ -219,7 +244,8 @@ extension LibraryViewModel {
     func loadLibrary() async {
         // handle filter groups
         let filters = self.activeFilters
-        let currentCategory = (isInUncategorizedCategory || isInRealCategory) ? self.currentCategory : nil
+        let selectedRealCategories = self.selectedRealCategories
+        let includeUncategorized = self.isInUncategorizedCategory
 
         let (
             success,
@@ -235,14 +261,23 @@ extension LibraryViewModel {
             var unappliedFilters: [LibraryFilter] = []
 
             let request = LibraryMangaObject.fetchRequest()
-            if let currentCategory {
-                if currentCategory.isEmpty {
-                    request.predicate = NSPredicate(format: "manga != nil AND categories.@count == 0")
-                } else {
-                    request.predicate = NSPredicate(format: "manga != nil AND ANY categories.title == %@", currentCategory)
-                }
-            } else {
+            var categoryPredicates: [NSPredicate] = []
+            if includeUncategorized {
+                categoryPredicates.append(NSPredicate(format: "categories.@count == 0"))
+            }
+            if !selectedRealCategories.isEmpty {
+                categoryPredicates.append(NSPredicate(format: "ANY categories.title IN %@", selectedRealCategories))
+            }
+            if categoryPredicates.isEmpty {
                 request.predicate = NSPredicate(format: "manga != nil")
+            } else {
+                let categoryPredicate = categoryPredicates.count == 1
+                    ? categoryPredicates[0]
+                    : NSCompoundPredicate(orPredicateWithSubpredicates: categoryPredicates)
+                request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                    NSPredicate(format: "manga != nil"),
+                    categoryPredicate
+                ])
             }
             if sortMethod != .unreadChapters {
                 request.sortDescriptors = [
@@ -770,7 +805,7 @@ extension LibraryViewModel {
     }
 
     func addToCurrentCategory(manga: MangaInfo) async {
-        guard let currentCategory, isInRealCategory else { return }
+        guard let currentCategory = singleRealCategory else { return }
         await CoreDataManager.shared.addCategoriesToManga(
             mangaId: manga.id,
             categories: [currentCategory]
@@ -778,7 +813,7 @@ extension LibraryViewModel {
     }
 
     func removeFromCurrentCategory(manga: MangaInfo) async {
-        guard let currentCategory, isInRealCategory else { return }
+        guard let currentCategory = singleRealCategory else { return }
         pinnedManga.removeAll { $0.id == manga.id }
         self.manga.removeAll { $0.id == manga.id }
         await CoreDataManager.shared.removeCategoriesFromManga(

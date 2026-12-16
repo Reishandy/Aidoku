@@ -31,9 +31,14 @@ extension CoreDataManager {
 
     /// Get all library manga objects.
     func getLibraryManga(category: String? = nil, context: NSManagedObjectContext) -> [LibraryMangaObject] {
+        getLibraryManga(categories: category.map { [$0] }, context: context)
+    }
+
+    /// Get all library manga objects matching any of the given categories (or all if nil/empty).
+    func getLibraryManga(categories: [String]?, context: NSManagedObjectContext) -> [LibraryMangaObject] {
         let request = LibraryMangaObject.fetchRequest()
-        if let category = category {
-            request.predicate = NSPredicate(format: "manga != nil AND any categories.title = %@", category)
+        if let categories, !categories.isEmpty {
+            request.predicate = NSPredicate(format: "manga != nil AND ANY categories.title IN %@", categories)
         } else {
             request.predicate = NSPredicate(format: "manga != nil")
         }
@@ -56,9 +61,17 @@ extension CoreDataManager {
         category: String? = nil,
         context: NSManagedObjectContext
     ) -> Bool {
+        hasLibraryManga(categories: category.map { [$0] }, context: context)
+    }
+
+    /// Check if any library manga objects exist (optionally in any of the given categories).
+    func hasLibraryManga(
+        categories: [String]?,
+        context: NSManagedObjectContext
+    ) -> Bool {
         let request = LibraryMangaObject.fetchRequest()
-        if let category {
-            request.predicate = NSPredicate(format: "manga != nil AND any categories.title = %@", category)
+        if let categories, !categories.isEmpty {
+            request.predicate = NSPredicate(format: "manga != nil AND ANY categories.title IN %@", categories)
         } else {
             request.predicate = NSPredicate(format: "manga != nil")
         }

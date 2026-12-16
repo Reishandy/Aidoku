@@ -22,6 +22,7 @@ struct LibrarySettings: Sendable {
             pinTitles,
             lockLibrary,
             currentCategory,
+            currentCategories,
             defaultCategory,
             lockedCategories,
             showUncategorizedCategory,
@@ -50,6 +51,7 @@ struct LibrarySettings: Sendable {
     let lockLibrary = SettingsKey<Bool>("Library.lockLibrary", default: false)
 
     let currentCategory = SettingsKey<String?>("Library.currentCategory")
+    let currentCategories = SettingsKey<[String]>("Library.currentCategories", default: [])
     let defaultCategory = SettingsKey<String?>("Library.defaultCategory")
     let lockedCategories = SettingsKey<[String]>("Library.lockedCategories", default: [])
     let showUncategorizedCategory = SettingsKey<Bool>("Library.showUncategorizedCategory", default: false)

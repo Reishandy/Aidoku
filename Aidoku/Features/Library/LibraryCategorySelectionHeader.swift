@@ -10,16 +10,22 @@ import UIKit
 // based on MangaListSelectionHeaderDelegate
 
 protocol LibraryCategorySelectionHeaderDelegate: AnyObject {
-    func optionSelected(_ indexPath: IndexPath)
+    func optionsSelected(_ indexPaths: [IndexPath])
 }
 
 class LibraryCategorySelectionHeader: UICollectionReusableView {
     weak var delegate: LibraryCategorySelectionHeaderDelegate?
 
+    struct Option {
+        let title: String
+        var allowsMultipleSelection = false
+    }
+
     struct Section {
         var title: String?
-        var options: [String] = []
+        var options: [Option] = []
     }
+
     var options: [Section] = [] {
         didSet { updateMenu() }
     }
@@ -30,8 +36,7 @@ class LibraryCategorySelectionHeader: UICollectionReusableView {
     private let titleLabel = UILabel()
     private let menuButton = UIButton(type: .roundedRect)
 
-    private var selectedSection: Int = 0
-    private var selectedOption: Int = 0
+    private(set) var selectedOptions: [IndexPath] = [IndexPath(row: 0, section: 0)]
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -48,19 +53,16 @@ class LibraryCategorySelectionHeader: UICollectionReusableView {
         addSubview(titleLabel)
 
         menuButton.tintColor = .label
-        menuButton.setImage(
-            UIImage(
-                systemName: "chevron.down",
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 13)
-            ),
-            for: .normal
+        var config = UIButton.Configuration.plain()
+        config.image = UIImage(
+            systemName: "chevron.down",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 13)
         )
-
-        // Move chevron to right side
-        menuButton.configuration = .plain()
-        menuButton.configuration?.imagePadding = 3
-        menuButton.configuration?.imagePlacement = .trailing
-        menuButton.configuration?.contentInsets = .zero
+        config.imagePadding = 3
+        config.imagePlacement = .trailing
+        config.contentInsets = .zero
+        config.titleLineBreakMode = .byTruncatingTail
+        menuButton.configuration = config
 
         updateMenu()
         menuButton.showsMenuAsPrimaryAction = true
@@ -76,43 +78,86 @@ class LibraryCategorySelectionHeader: UICollectionReusableView {
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -4),
 
             menuButton.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 5),
+            menuButton.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -16),
             menuButton.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -4)
         ])
     }
 
-    func updateMenu() {
+    private func makeMenuChildren() -> [UIMenuElement] {
         var menus: [UIMenuElement] = []
         for (i, section) in options.enumerated() {
             var children: [UIAction] = []
             for (j, option) in section.options.enumerated() {
                 let indexPath = IndexPath(row: j, section: i)
-                let selected = selectedSection == i && selectedOption == j
+                let selected = selectedOptions.contains(indexPath)
+                let attributes: UIMenuElement.Attributes = if option.allowsMultipleSelection, #available(iOS 16.0, *) {
+                    .keepsMenuPresented
+                } else {
+                    []
+                }
                 children.append(
                     UIAction(
-                        title: option,
+                        title: option.title,
                         image: lockedOptions.contains(indexPath) ? UIImage(systemName: "lock.fill") : nil,
+                        attributes: attributes,
                         state: selected ? .on : .off
-                    ) { _ in
-                        self.setSelectedOption(indexPath)
+                    ) { [weak self] _ in
+                        self?.toggleOption(indexPath)
                     }
                 )
             }
             menus.append(UIMenu(title: section.title ?? "", options: .displayInline, children: children))
         }
-        let menu = UIMenu(children: menus)
-        menuButton.menu = menu
-
-        let title = options[safe: selectedSection]?.options[safe: selectedOption] ?? ""
-        menuButton.setTitle(title, for: .normal)
+        return menus
     }
 
-    func setSelectedOption(_ indexPath: IndexPath) {
-        guard selectedSection != indexPath.section || selectedOption != indexPath.row else {
+    func updateMenu() {
+        let children = makeMenuChildren()
+        menuButton.menu = UIMenu(children: children)
+        menuButton.contextMenuInteraction?.updateVisibleMenu { menu in
+            menu.replacingChildren(children)
+        }
+
+        let title = selectedOptions
+            .compactMap { options[safe: $0.section]?.options[safe: $0.row]?.title }
+            .joined(separator: ", ")
+        menuButton.configuration?.title = title
+    }
+
+    func toggleOption(_ indexPath: IndexPath) {
+        guard let option = options[safe: indexPath.section]?.options[safe: indexPath.row] else {
             return
         }
-        selectedSection = indexPath.section
-        selectedOption = indexPath.row
+
+        let newSelection: [IndexPath]
+        if option.allowsMultipleSelection {
+            var updated = selectedOptions.filter {
+                options[safe: $0.section]?.options[safe: $0.row]?.allowsMultipleSelection == true
+            }
+            if let existingIndex = updated.firstIndex(of: indexPath) {
+                updated.remove(at: existingIndex)
+            } else {
+                updated.append(indexPath)
+            }
+            if updated.isEmpty {
+                newSelection = [IndexPath(row: 0, section: 0)]
+            } else {
+                newSelection = updated.sorted { ($0.section, $0.row) < ($1.section, $1.row) }
+            }
+        } else {
+            newSelection = [indexPath]
+        }
+
+        guard newSelection != selectedOptions else {
+            return
+        }
+        selectedOptions = newSelection
         updateMenu()
-        delegate?.optionSelected(indexPath)
+        delegate?.optionsSelected(selectedOptions)
+    }
+
+    func setSelectedOptions(_ indexPaths: [IndexPath]) {
+        selectedOptions = indexPaths.isEmpty ? [IndexPath(row: 0, section: 0)] : indexPaths
+        updateMenu()
     }
 }

@@ -56,7 +56,7 @@ class LibraryViewController: OldMangaCollectionViewController {
     private lazy var lockedStackView = LockedPageStackView()
 
     private lazy var locked = viewModel.isCategoryLocked()
-    private var ignoreOptionChange = false
+    private var categorySelectionTask: Task<Void, Never>?
     private var lastSearch: String?
 
     private let libraryUndoManager = UndoManager()
@@ -119,7 +119,7 @@ class LibraryViewController: OldMangaCollectionViewController {
         let searchController = UISearchController(searchResultsController: nil)
         searchController.searchResultsUpdater = self
         searchController.obscuresBackgroundDuringPresentation = false
-        searchController.searchBar.placeholder = viewModel.currentCategory == nil
+        searchController.searchBar.placeholder = viewModel.isAllSelected
             ? NSLocalizedString("LIBRARY_SEARCH")
             : NSLocalizedString("CATEGORY_SEARCH")
         navigationItem.searchController = searchController
@@ -167,42 +167,8 @@ class LibraryViewController: OldMangaCollectionViewController {
             guard let self, header.options.isEmpty else { return }
 
             header.delegate = self
-            var options: [LibraryCategorySelectionHeader.Section] = []
-            if AppSettings.library.showUncategorizedCategory.get() {
-                options.append(.init(options: [NSLocalizedString("ALL"), NSLocalizedString("UNCATEGORIZED")]))
-            } else {
-                options.append(.init(options: [NSLocalizedString("ALL")]))
-            }
-            if !viewModel.categories.isEmpty {
-                options.append(.init(title: NSLocalizedString("CATEGORIES"), options: viewModel.categories))
-            }
-            if !viewModel.filterGroups.isEmpty {
-                options.append(.init(title: NSLocalizedString("FILTER_GROUPS"), options: viewModel.filterGroups.map { $0.title }))
-            }
-            header.options = options
-            if let currentCategory = viewModel.currentCategory {
-                if let index = viewModel.categories.firstIndex(of: currentCategory) {
-                    header.setSelectedOption(IndexPath(row: index, section: 1))
-                } else if let index = viewModel.filterGroups.firstIndex(where: { $0.title == currentCategory }) {
-                    header.setSelectedOption(IndexPath(row: index, section: viewModel.categories.isEmpty ? 1 : 2))
-                } else if currentCategory.isEmpty {
-                    header.setSelectedOption(.init(row: 1, section: 0))
-                }
-            }
-
-            // load locked icons
-            if AppSettings.library.lockLibrary.get() {
-                let lockedCategories = AppSettings.library.lockedCategories.get()
-                header.lockedOptions = [IndexPath(row: 0, section: 0)] + lockedCategories.compactMap { category -> IndexPath? in
-                    if let index = self.viewModel.categories.firstIndex(of: category) {
-                        return IndexPath(row: index, section: 1)
-                    }
-                    if let index = self.viewModel.filterGroups.firstIndex(where: { $0.title == category }) {
-                        return IndexPath(row: index, section: self.viewModel.categories.isEmpty ? 1 : 2)
-                    }
-                    return nil
-                }
-            }
+            self.configureHeader(header)
+            self.updateHeaderLockIcons(header: header)
         }
 
         dataSource.supplementaryViewProvider = { collectionView, kind, indexPath in
@@ -221,7 +187,7 @@ class LibraryViewController: OldMangaCollectionViewController {
 
         // locked text view
         lockedStackView.isHidden = true
-        lockedStackView.text = viewModel.currentCategory == nil
+        lockedStackView.text = viewModel.isAllSelected
             ? NSLocalizedString("LIBRARY_LOCKED")
             : NSLocalizedString("CATEGORY_LOCKED")
         lockedStackView.buttonText = NSLocalizedString("VIEW_LIBRARY")
@@ -357,7 +323,7 @@ class LibraryViewController: OldMangaCollectionViewController {
             }
         }
         addObserver(forName: .updateMangaCategories) { [weak self] _ in
-            guard let self, self.viewModel.currentCategory != nil else { return }
+            guard let self, !self.viewModel.isAllSelected else { return }
             Task { @MainActor in
                 await self.viewModel.loadLibrary()
                 self.updateDataSource()
@@ -620,14 +586,14 @@ extension LibraryViewController {
     // should be called when category changes and when library loads initially
     func updateEmptyStack() {
         emptyStackView.imageSystemName = "books.vertical.fill"
-        emptyStackView.title = viewModel.currentCategory == nil
+        emptyStackView.title = viewModel.isAllSelected
             ? NSLocalizedString("LIBRARY_EMPTY")
             : NSLocalizedString("CATEGORY_EMPTY")
         emptyStackView.text = viewModel.actuallyEmpty
             ? NSLocalizedString("LIBRARY_ADD_CONTENT")
             : NSLocalizedString("LIBRARY_ADJUST_FILTERS")
 
-        navigationItem.searchController?.searchBar.placeholder = viewModel.currentCategory == nil
+        navigationItem.searchController?.searchBar.placeholder = viewModel.isAllSelected
             ? NSLocalizedString("LIBRARY_SEARCH")
             : NSLocalizedString("CATEGORY_SEARCH")
     }
@@ -676,7 +642,9 @@ extension LibraryViewController {
                         UIAlertAction(title: NSLocalizedString("REFRESH_ANYWAYS"), style: .default) { _ in
                             Task {
                                 await MangaManager.shared.backgroundRefreshLibrary(
-                                    category: self.viewModel.isInRealCategory ? self.viewModel.currentCategory : nil,
+                                    categories: (!self.viewModel.isInUncategorizedCategory && !self.viewModel.selectedRealCategories.isEmpty)
+                                        ? self.viewModel.selectedRealCategories
+                                        : nil,
                                     skipReachabilityCheck: true
                                 )
                             }
@@ -690,7 +658,9 @@ extension LibraryViewController {
         guard !isBlockedByNoWifi else { return }
         Task {
             await MangaManager.shared.backgroundRefreshLibrary(
-                category: viewModel.isInRealCategory ? viewModel.currentCategory : nil
+                categories: (!viewModel.isInUncategorizedCategory && !viewModel.selectedRealCategories.isEmpty)
+                    ? viewModel.selectedRealCategories
+                    : nil
             )
         }
     }
@@ -721,7 +691,7 @@ extension LibraryViewController {
     }
 
     @objc func removeSelectedFromLibrary() {
-        let inCategory = viewModel.isInRealCategory
+        let inCategory = viewModel.singleRealCategory != nil
         let selectedItems = collectionView.indexPathsForSelectedItems ?? []
         confirmAction(
             actions: inCategory ? [
@@ -756,7 +726,7 @@ extension LibraryViewController {
         present(
             UINavigationController(rootViewController: AddToCategoryViewController(
                 manga: manga,
-                disabledCategories: viewModel.isInRealCategory ? [viewModel.currentCategory!] : []
+                disabledCategories: viewModel.singleRealCategory.map { [$0] } ?? []
             )),
             animated: true
         )
@@ -865,7 +835,7 @@ extension LibraryViewController {
         }
         lockBarButton.image = UIImage(systemName: locked ? "lock" : "lock.open")
 
-        lockedStackView.text = viewModel.currentCategory == nil
+        lockedStackView.text = viewModel.isAllSelected
             ? NSLocalizedString("LIBRARY_LOCKED")
             : NSLocalizedString("CATEGORY_LOCKED")
 
@@ -889,26 +859,79 @@ extension LibraryViewController {
         }
     }
 
-    func updateHeaderLockIcons() {
-        guard let header = (collectionView.supplementaryView(
+    func makeHeaderOptions() -> [LibraryCategorySelectionHeader.Section] {
+        var options: [LibraryCategorySelectionHeader.Section] = []
+        if AppSettings.library.showUncategorizedCategory.get() {
+            options.append(.init(options: [
+                .init(title: NSLocalizedString("ALL"), allowsMultipleSelection: false),
+                .init(title: NSLocalizedString("UNCATEGORIZED"), allowsMultipleSelection: true)
+            ]))
+        } else {
+            options.append(.init(options: [
+                .init(title: NSLocalizedString("ALL"), allowsMultipleSelection: false)
+            ]))
+        }
+        if !viewModel.categories.isEmpty {
+            options.append(.init(
+                title: NSLocalizedString("CATEGORIES"),
+                options: viewModel.categories.map { .init(title: $0, allowsMultipleSelection: true) }
+            ))
+        }
+        if !viewModel.filterGroups.isEmpty {
+            options.append(.init(
+                title: NSLocalizedString("FILTER_GROUPS"),
+                options: viewModel.filterGroups.map { .init(title: $0.title, allowsMultipleSelection: false) }
+            ))
+        }
+        return options
+    }
+
+    func selectedHeaderIndexPaths() -> [IndexPath] {
+        if viewModel.currentCategories.isEmpty {
+            return [IndexPath(row: 0, section: 0)]
+        }
+        var indexPaths: [IndexPath] = []
+        for category in viewModel.currentCategories {
+            if category.isEmpty {
+                if AppSettings.library.showUncategorizedCategory.get() {
+                    indexPaths.append(IndexPath(row: 1, section: 0))
+                }
+            } else if let index = viewModel.categories.firstIndex(of: category) {
+                indexPaths.append(IndexPath(row: index, section: 1))
+            } else if let index = viewModel.filterGroups.firstIndex(where: { $0.title == category }) {
+                indexPaths.append(IndexPath(row: index, section: viewModel.categories.isEmpty ? 1 : 2))
+            }
+        }
+        let sorted = indexPaths.sorted { ($0.section, $0.row) < ($1.section, $1.row) }
+        return sorted.isEmpty ? [IndexPath(row: 0, section: 0)] : sorted
+    }
+
+    func lockedHeaderIndexPaths() -> [IndexPath] {
+        guard AppSettings.library.lockLibrary.get() else { return [] }
+        let lockedCategories = AppSettings.library.lockedCategories.get()
+        return [IndexPath(row: 0, section: 0)] + lockedCategories.compactMap { category -> IndexPath? in
+            if let index = viewModel.categories.firstIndex(of: category) {
+                return IndexPath(row: index, section: 1)
+            }
+            if let index = viewModel.filterGroups.firstIndex(where: { $0.title == category }) {
+                return IndexPath(row: index, section: viewModel.categories.isEmpty ? 1 : 2)
+            }
+            return nil
+        }
+    }
+
+    func configureHeader(_ header: LibraryCategorySelectionHeader) {
+        header.options = makeHeaderOptions()
+        header.setSelectedOptions(selectedHeaderIndexPaths())
+    }
+
+    func updateHeaderLockIcons(header: LibraryCategorySelectionHeader? = nil) {
+        guard let targetHeader = header ?? (collectionView.supplementaryView(
             forElementKind: UICollectionView.elementKindSectionHeader, at: IndexPath(index: 0)
         ) as? LibraryCategorySelectionHeader) else {
             return
         }
-        if AppSettings.library.lockLibrary.get() {
-            let lockedCategories = AppSettings.library.lockedCategories.get()
-            header.lockedOptions = [IndexPath(row: 0, section: 0)] + lockedCategories.compactMap { category -> IndexPath? in
-                if let index = self.viewModel.categories.firstIndex(of: category) {
-                    return IndexPath(row: index, section: 1)
-                }
-                if let index = self.viewModel.filterGroups.firstIndex(where: { $0.title == category }) {
-                    return IndexPath(row: index, section: self.viewModel.categories.isEmpty ? 1 : 2)
-                }
-                return nil
-            }
-        } else {
-            header.lockedOptions = []
-        }
+        targetHeader.lockedOptions = lockedHeaderIndexPaths()
     }
 
     // update category options in header
@@ -918,35 +941,7 @@ extension LibraryViewController {
         ) as? LibraryCategorySelectionHeader) else {
             return
         }
-
-        ignoreOptionChange = true
-        defer { ignoreOptionChange = false }
-
-        var options: [LibraryCategorySelectionHeader.Section] = []
-        if AppSettings.library.showUncategorizedCategory.get() {
-            options.append(.init(options: [NSLocalizedString("ALL"), NSLocalizedString("UNCATEGORIZED")]))
-        } else {
-            options.append(.init(options: [NSLocalizedString("ALL")]))
-        }
-        if !viewModel.categories.isEmpty {
-            options.append(.init(title: NSLocalizedString("CATEGORIES"), options: viewModel.categories))
-        }
-        if !viewModel.filterGroups.isEmpty {
-            options.append(.init(title: NSLocalizedString("FILTER_GROUPS"), options: viewModel.filterGroups.map { $0.title }))
-        }
-        header.options = options
-
-        if let currentCategory = viewModel.currentCategory {
-            if let index = viewModel.categories.firstIndex(of: currentCategory) {
-                header.setSelectedOption(IndexPath(row: index, section: 1))
-            } else if let index = viewModel.filterGroups.firstIndex(where: { $0.title == currentCategory }) {
-                header.setSelectedOption(IndexPath(row: index, section: viewModel.categories.isEmpty ? 1 : 2))
-            } else if currentCategory.isEmpty {
-                header.setSelectedOption(.init(row: 1, section: 0))
-            }
-        } else {
-            header.setSelectedOption(.init(row: 0, section: 0))
-        }
+        configureHeader(header)
     }
 }
 
@@ -1261,32 +1256,42 @@ extension LibraryViewController {
 
 // MARK: - Listing Header Delegate
 extension LibraryViewController: LibraryCategorySelectionHeaderDelegate {
-    nonisolated func optionSelected(_ indexPath: IndexPath) {
+    nonisolated func optionsSelected(_ indexPaths: [IndexPath]) {
         Task { @MainActor in
-            guard !ignoreOptionChange else {
-                ignoreOptionChange = false
-                return
-            }
-            if indexPath.section == 0 {
-                if indexPath.row == 0 {
-                    viewModel.currentCategory = nil
-                } else {
-                    viewModel.currentCategory = ""
+            var selected: [String] = []
+            for indexPath in indexPaths {
+                if indexPath.section == 0 {
+                    if indexPath.row == 0 {
+                        selected = []
+                        break
+                    } else {
+                        selected.append("")
+                    }
+                } else if indexPath.section == 1 && !viewModel.categories.isEmpty {
+                    if let category = viewModel.categories[safe: indexPath.row] {
+                        selected.append(category)
+                    }
+                } else if indexPath.section == 2 || (indexPath.section == 1 && viewModel.categories.isEmpty) {
+                    if let group = viewModel.filterGroups[safe: indexPath.row] {
+                        selected = [group.title]
+                        break
+                    }
                 }
-            } else if indexPath.section == 1 && !viewModel.categories.isEmpty {
-                viewModel.currentCategory = viewModel.categories[indexPath.row]
-            } else if indexPath.section == 2 || (indexPath.section == 1 && viewModel.categories.isEmpty) {
-                viewModel.currentCategory = viewModel.filterGroups[indexPath.row].title
             }
+            viewModel.currentCategories = selected
             locked = viewModel.isCategoryLocked()
             updateLockState()
             deselectAllItems()
             updateToolbar()
             updateNavbarItems()
 
-            await viewModel.loadLibrary()
-            updateEmptyStack()
-            updateDataSource()
+            categorySelectionTask?.cancel()
+            categorySelectionTask = Task {
+                await viewModel.loadLibrary()
+                guard !Task.isCancelled else { return }
+                updateEmptyStack()
+                updateDataSource()
+            }
         }
     }
 }
@@ -1592,7 +1597,7 @@ extension LibraryViewController {
                 ))
             }
 
-            if self.viewModel.isInRealCategory {
+            if self.viewModel.singleRealCategory != nil {
                 bottomMenuChildren.append(UIAction(
                     title: NSLocalizedString("REMOVE_FROM_CATEGORY"),
                     image: UIImage(systemName: "folder.badge.minus"),
@@ -1706,7 +1711,7 @@ extension LibraryViewController {
 
     @discardableResult
     func removeFromCategory(mangaInfo: [MangaInfo]) -> Task<Void, Never>? {
-        guard let currentCategory = viewModel.currentCategory else { return nil }
+        guard let currentCategory = viewModel.singleRealCategory else { return nil }
         let mangaCount = mangaInfo.count
         let actionName =
             mangaCount > 1

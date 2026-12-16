@@ -191,6 +191,11 @@ extension CategoriesView {
                     locked.remove(at: oldIndex)
                     AppSettings.library.lockedCategories.set(locked)
                 }
+                var current = AppSettings.library.currentCategories.get()
+                if current.contains(title) {
+                    current.removeAll { $0 == title }
+                    AppSettings.library.currentCategories.set(current)
+                }
                 return true
             } catch {
                 LogManager.logger.error("CategoriesView.removeCategory(title: \(title)): \(error)")
@@ -213,6 +218,11 @@ extension CategoriesView {
                         if let oldIndex = locked.firstIndex(of: title) {
                             locked[oldIndex] = newTitle
                             AppSettings.library.lockedCategories.set(locked)
+                        }
+                        var current = AppSettings.library.currentCategories.get()
+                        if current.contains(title) {
+                            current = current.map { $0 == title ? newTitle : $0 }
+                            AppSettings.library.currentCategories.set(current)
                         }
                         return CoreDataManager.shared.getCategoryTitles(context: context)
                     } catch {

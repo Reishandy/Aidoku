@@ -67,7 +67,7 @@ actor MangaManager {
     private var lastBgSubtitle: String?
     private var lastLoggedRefreshProgressBucket: Int = -1
 
-    private var targetCategory: String?
+    private var targetCategories: [String]?
     private var skipReachabilityCheck: Bool = false
 
     private static let maxConcurrentLibraryUpdateTasks = 6
@@ -460,7 +460,7 @@ extension MangaManager {
     private func runBackgroundLibraryRefresh(bgTask: BGTask) async -> LibraryRefreshStatus {
         let progressTask = bgTask as? ProgressReporting
         return await refreshLibraryInternal(
-            category: targetCategory,
+            categories: targetCategories,
             skipReachabilityCheck: skipReachabilityCheck,
             forceAll: false,
             bgTask: bgTask,
@@ -484,9 +484,9 @@ extension MangaManager {
         }
     }
 
-    private func hasLibraryManga(category: String?) async -> Bool {
+    private func hasLibraryManga(categories: [String]?) async -> Bool {
         await CoreDataManager.shared.container.performBackgroundTask { context in
-            CoreDataManager.shared.hasLibraryManga(category: category, context: context)
+            CoreDataManager.shared.hasLibraryManga(categories: categories, context: context)
         }
     }
 
@@ -547,7 +547,7 @@ extension MangaManager {
             }
             // interval time has passed, refresh now
             Task {
-                guard await hasLibraryManga(category: nil) else { return }
+                guard await hasLibraryManga(categories: nil) else { return }
                 let isForeground = await MainActor.run { UIApplication.shared.applicationState == .active }
                 if isForeground {
                     await backgroundRefreshLibrary()
@@ -560,7 +560,7 @@ extension MangaManager {
         }
     }
 
-    func backgroundRefreshLibrary(category: String? = nil, skipReachabilityCheck: Bool = false) async {
+    func backgroundRefreshLibrary(categories: [String]? = nil, skipReachabilityCheck: Bool = false) async {
         guard !isBlockedByNoWifi(skipReachabilityCheck: skipReachabilityCheck) else {
             BGTaskScheduler.logger.notice(
                 "Skipping library refresh because Wi-Fi is required and unavailable"
@@ -568,12 +568,12 @@ extension MangaManager {
             scheduleDeferredLibraryRefresh()
             return
         }
-        guard await hasLibraryManga(category: category) else {
+        guard await hasLibraryManga(categories: categories) else {
             return
         }
 
         if libraryRefreshTask == nil && !isSubmittingContinuedRefresh {
-            targetCategory = category
+            targetCategories = categories
             self.skipReachabilityCheck = skipReachabilityCheck
         }
 
@@ -612,7 +612,7 @@ extension MangaManager {
                         try? await Task.sleep(nanoseconds: 5_000_000_000)
                         await self?.handleContinuedRefreshSubmitTimeout(
                             token: token,
-                            category: category,
+                            categories: categories,
                             skipReachabilityCheck: skipReachabilityCheck
                         )
                     }
@@ -631,12 +631,12 @@ extension MangaManager {
         }
 #endif
 
-        await refreshLibrary(category: category, skipReachabilityCheck: skipReachabilityCheck)
+        await refreshLibrary(categories: categories, skipReachabilityCheck: skipReachabilityCheck)
     }
 
     private func handleContinuedRefreshSubmitTimeout(
         token: UUID,
-        category: String?,
+        categories: [String]?,
         skipReachabilityCheck: Bool
     ) async {
         guard continuedRefreshSubmitToken == token, isSubmittingContinuedRefresh else { return }
@@ -647,19 +647,19 @@ extension MangaManager {
         )
         let isForeground = await MainActor.run { UIApplication.shared.applicationState == .active }
         if isForeground {
-            await refreshLibrary(category: category, skipReachabilityCheck: skipReachabilityCheck)
+            await refreshLibrary(categories: categories, skipReachabilityCheck: skipReachabilityCheck)
         }
     }
 
     /// Refresh manga objects in library.
     func refreshLibrary(
-        category: String? = nil,
+        categories: [String]? = nil,
         skipReachabilityCheck: Bool? = nil,
         forceAll: Bool = false,
         task: (ProgressReporting & Sendable)? = nil
     ) async {
         _ = await refreshLibraryInternal(
-            category: category,
+            categories: categories,
             skipReachabilityCheck: skipReachabilityCheck ?? self.skipReachabilityCheck,
             forceAll: forceAll,
             bgTask: nil,
@@ -668,7 +668,7 @@ extension MangaManager {
     }
 
     private func refreshLibraryInternal(
-        category: String?,
+        categories: [String]?,
         skipReachabilityCheck: Bool,
         forceAll: Bool,
         bgTask: BGTask?,
@@ -700,7 +700,7 @@ extension MangaManager {
 
         let task = Task<LibraryRefreshOutcome, Never> {
             await doLibraryRefresh(
-                category: category,
+                categories: categories,
                 skipReachabilityCheck: skipReachabilityCheck,
                 forceAll: forceAll,
                 deferAutoDownloadStart: deferAutoDownloadStart,
@@ -720,7 +720,7 @@ extension MangaManager {
         libraryRefreshTask = nil
         libraryRefreshCancellation = nil
         AppSettings.flags.libraryRefreshInProgress.reset()
-        self.targetCategory = nil
+        self.targetCategories = nil
         self.skipReachabilityCheck = false
 
         if cancellationFlag.isCancelled {
@@ -872,7 +872,7 @@ extension MangaManager {
     }
 
     private func doLibraryRefresh(
-        category: String?,
+        categories: [String]?,
         skipReachabilityCheck: Bool,
         forceAll: Bool,
         deferAutoDownloadStart: Bool,
@@ -897,7 +897,7 @@ extension MangaManager {
 
         // fetch all library items from db
         let allManga = await CoreDataManager.shared.container.performBackgroundTask { context in
-            CoreDataManager.shared.getLibraryManga(category: category, context: context).compactMap { $0.manga?.toManga() }
+            CoreDataManager.shared.getLibraryManga(categories: categories, context: context).compactMap { $0.manga?.toManga() }
         }
         guard !cancellationFlag.isCancelled else { return .init(status: .cancelled, queuedAutoDownloads: false) }
 
@@ -912,7 +912,10 @@ extension MangaManager {
         }
 
         let skipOptions = forceAll ? [] : AppSettings.library.skipTitles.get()
-        let excludedCategories = forceAll ? [] : AppSettings.library.excludedUpdateCategories.get().filter { $0 != category }
+        let selectedCategorySet = Set(categories ?? [])
+        let excludedCategories = forceAll
+            ? []
+            : AppSettings.library.excludedUpdateCategories.get().filter { !selectedCategorySet.contains($0) }
         let updateMetadata = forceAll || AppSettings.library.refreshMetadata.get()
 
         await refreshStarted?()
