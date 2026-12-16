@@ -13,6 +13,11 @@ extension ImageRequest.UserInfoKey {
     static let processesKey: Self = "aidoku/usesPageProcessor"
 }
 
+struct PageInterceptorResult {
+    let image: AidokuRunner.PlatformImage?
+    let preservedOriginalData: Bool
+}
+
 struct PageInterceptorProcessor: ImageProcessing {
     let source: AidokuRunner.Source
     let pageContext: PageContext?
@@ -26,20 +31,34 @@ struct PageInterceptorProcessor: ImageProcessing {
     func process(_ container: ImageContainer, context: ImageProcessingContext) throws -> ImageContainer {
         // image processing should be async so we don't have to block, but Nuke doesn't support this...
         // this isn't run on the main thread anyways, so appears to be fine for now
-        let output: AidokuRunner.PlatformImage? = try BlockingThrowingTask {
-            try await processAsync(container, context: context)
+        let output = try BlockingThrowingTask {
+            try await processAsyncWithMetadata(container, context: context)
         }.get()
 
         var container = container
-        container.image = output?.image
+        container.image = output.image?.image
             ?? container.data.flatMap { PlatformImage(data: $0) }
             ?? container.image
+        if output.preservedOriginalData, let data = container.data, AnimatedImageHelper.isAnimatedImageData(data) {
+            container.data = data
+            container.type = container.type ?? AssetType(data)
+        } else {
+            container.data = nil
+            container.type = nil
+        }
         return container
     }
 
     func processAsync(_ container: ImageContainer, context: ImageProcessingContext) async throws -> AidokuRunner.PlatformImage? {
+        try await processAsyncWithMetadata(container, context: context).image
+    }
+
+    func processAsyncWithMetadata(
+        _ container: ImageContainer,
+        context: ImageProcessingContext
+    ) async throws -> PageInterceptorResult {
         guard let request = context.request.urlRequest else {
-            return nil
+            return PageInterceptorResult(image: nil, preservedOriginalData: false)
         }
 
         let urlResponse = context.response.urlResponse as? HTTPURLResponse
@@ -52,14 +71,17 @@ struct PageInterceptorProcessor: ImageProcessing {
                 .compactMapValues { $0 as? String }
         }
 
-        let imageDescriptor = if let data = container.data {
+        var storedImage: PlatformImage?
+        let imageDescriptor: Int32
+        if let data = container.data {
             if let image = PlatformImage(data: data) {
-                try await source.store(value: image)
+                storedImage = image
+                imageDescriptor = try await source.store(value: image)
             } else {
-                try await source.store(value: data)
+                imageDescriptor = try await source.store(value: data)
             }
         } else {
-            try await source.store(value: container.image)
+            imageDescriptor = try await source.store(value: container.image)
         }
 
         let response = Response(
@@ -76,7 +98,13 @@ struct PageInterceptorProcessor: ImageProcessing {
 
         try await source.remove(value: imageDescriptor)
 
-        return result
+        let preservedOriginalData = container.data != nil
+            && (result == nil || (storedImage != nil && result?.image === storedImage))
+
+        return PageInterceptorResult(
+            image: result,
+            preservedOriginalData: preservedOriginalData
+        )
     }
 
     func processWithoutImage(request: ImageRequest) throws -> ImageContainer {

@@ -295,7 +295,8 @@ extension DownloadTask {
                 currentPage += 1
                 do {
                     if let base64 = page.base64, let data = Data(base64Encoded: base64) {
-                        try data.write(to: targetPath.appendingPathExtension("png"))
+                        let ext = AnimatedImageHelper.fileExtension(for: data) ?? "png"
+                        try data.write(to: targetPath.appendingPathExtension(ext))
                     } else if let text = page.text, let data = text.data(using: .utf8) {
                         try data.write(to: targetPath.appendingPathExtension("txt"))
                     } else if let image = page.image {
@@ -411,7 +412,7 @@ extension DownloadTask {
                     urlRequest: urlRequest,
                     userInfo: [.processesKey: true]
                 )
-                let newImage = try await pageInterceptor.processAsync(
+                let processed = try await pageInterceptor.processAsyncWithMetadata(
                     container,
                     context: .init(
                         request: request,
@@ -430,18 +431,28 @@ extension DownloadTask {
                         isCompleted: true
                     )
                 )
-                guard let newImage else {
+                guard let newImage = processed.image else {
                     throw DownloadError.pageProcessorFailed
                 }
-                resultData = newImage.pngData()
-                resultPath = page.targetPath.appendingPathExtension("png")
+                if
+                    processed.preservedOriginalData,
+                    let (rawData, res) = result,
+                    AnimatedImageHelper.isAnimatedImageData(rawData)
+                {
+                    let fileExtension = self.guessFileExtension(response: res, data: rawData, defaultValue: "png")
+                    resultData = rawData
+                    resultPath = page.targetPath.appendingPathExtension(fileExtension)
+                } else {
+                    resultData = newImage.pngData()
+                    resultPath = page.targetPath.appendingPathExtension("png")
+                }
             } catch {
                 LogManager.logger.error("Error processing image: \(error)")
             }
         } else if let (data, res) = result {
-            let fileExtention = self.guessFileExtension(response: res, defaultValue: "png")
+            let fileExtension = self.guessFileExtension(response: res, data: data, defaultValue: "png")
             resultData = data
-            resultPath = page.targetPath.appendingPathExtension(fileExtention)
+            resultPath = page.targetPath.appendingPathExtension(fileExtension)
         }
 
         return .init(page: page, data: resultData, targetPath: resultPath)
@@ -646,19 +657,27 @@ extension DownloadTask {
         return nil
     }
 
-    private nonisolated func guessFileExtension(response: URLResponse, defaultValue: String) -> String {
+    private nonisolated func guessFileExtension(response: URLResponse, data: Data? = nil, defaultValue: String) -> String {
+        if
+            let data,
+            let detectedExtension = AnimatedImageHelper.fileExtension(for: data),
+            LocalFileManager.allowedImageExtensions.contains(detectedExtension)
+        {
+            return detectedExtension
+        }
         if
             let suggestedFilename = response.suggestedFilename,
-            !suggestedFilename.isEmpty,
-            let pathExtension = URL(string: suggestedFilename)?.pathExtension,
-            LocalFileManager.allowedImageExtensions.contains(pathExtension.lowercased())
+            !suggestedFilename.isEmpty
         {
-            return pathExtension
+            let pathExtension = URL(fileURLWithPath: suggestedFilename).pathExtension.lowercased()
+            if LocalFileManager.allowedImageExtensions.contains(pathExtension) {
+                return pathExtension
+            }
         }
         if
             let mimeType = response.mimeType,
             let type = UTType(mimeType: mimeType),
-            let pathExtension = type.preferredFilenameExtension,
+            let pathExtension = type.preferredFilenameExtension?.lowercased(),
             LocalFileManager.allowedImageExtensions.contains(pathExtension)
         {
             return pathExtension

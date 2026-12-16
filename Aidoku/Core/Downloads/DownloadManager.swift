@@ -81,7 +81,8 @@ actor DownloadManager {
                     guard !url.lastPathComponent.hasPrefix(".") else {
                         return nil
                     }
-                    if LocalFileManager.allowedTextExtensions.contains(url.pathExtension) {
+                    let pathExtension = url.pathExtension.lowercased()
+                    if LocalFileManager.allowedTextExtensions.contains(pathExtension) {
                         // add description file to list
                         if url.lastPathComponent.hasSuffix("desc.txt") {
                             descriptionFiles.append(url)
@@ -91,7 +92,7 @@ actor DownloadManager {
                         let text: String? = try? String(contentsOf: url)
                         guard let text else { return nil }
                         return AidokuRunner.Page(content: .text(text))
-                    } else if LocalFileManager.allowedImageExtensions.contains(url.pathExtension) {
+                    } else if LocalFileManager.allowedImageExtensions.contains(pathExtension) {
                         // load file as image
                         return AidokuRunner.Page(content: .url(url: url, context: nil))
                     } else {

@@ -6,7 +6,6 @@
 //
 
 import AidokuRunner
-import Gifu
 import MarkdownUI
 import Nuke
 import SwiftUI
@@ -19,7 +18,7 @@ class ReaderPageView: UIView {
 
     private let temporaryPageStore: ReaderTemporaryPageStore
 
-    let imageView = GIFImageView()
+    let imageView = AnimatedImageView()
     let progressView = CircularProgressView(frame: CGRect(x: 0, y: 0, width: 40, height: 40))
 
     @available(iOS 16.0, *)
@@ -282,7 +281,10 @@ extension ReaderPageView {
             guard let response else {
                 return false
             }
-            setPageImage(response.image, gifData: response.container.type == .gif ? response.container.data : nil)
+            setPageImage(
+                response.image,
+                animatedData: AnimatedImageHelper.animatedData(from: response.container)
+            )
             completion?(true)
             return true
         } catch {
@@ -300,7 +302,10 @@ extension ReaderPageView {
                             result = nil
                     }
                     if let result {
-                        setPageImage(result.image, gifData: result.type == .gif ? result.data : nil)
+                        setPageImage(
+                            result.image,
+                            animatedData: AnimatedImageHelper.animatedData(from: result)
+                        )
                         completion?(true)
                         return true
                     }
@@ -331,16 +336,27 @@ extension ReaderPageView {
 
         if ImagePipeline.shared.cache.containsCachedImage(for: request) {
             let imageContainer = ImagePipeline.shared.cache.cachedImage(for: request)
-            setPageImage(imageContainer?.image)
+            setPageImage(
+                imageContainer?.image,
+                animatedData: AnimatedImageHelper.animatedData(from: imageContainer)
+            )
             return true
         }
 
-        let image: UIImage? = await Task.detached {
+        let container: ImageContainer? = await Task.detached {
             guard
                 let imageData = Data(base64Encoded: base64),
                 var image = UIImage(data: imageData)
             else {
                 return nil
+            }
+
+            if AnimatedImageHelper.isAnimatedImageData(imageData) {
+                return ImageContainer(
+                    image: image,
+                    type: AssetType(imageData),
+                    data: imageData
+                )
             }
 
             if UserDefaults.standard.bool(forKey: "Reader.cropBorders") {
@@ -361,12 +377,15 @@ extension ReaderPageView {
                 }
             }
 
-            return image
+            return ImageContainer(image: image)
         }.value
-        guard let image else { return false }
+        guard let container else { return false }
 
-        ImagePipeline.shared.cache.storeCachedImage(ImageContainer(image: image), for: request)
-        setPageImage(image)
+        ImagePipeline.shared.cache.storeCachedImage(container, for: request)
+        setPageImage(
+            container.image,
+            animatedData: AnimatedImageHelper.animatedData(from: container)
+        )
 
         return true
     }
@@ -434,7 +453,7 @@ extension ReaderPageView {
     func setPageText(text: String) {
         cancelDictionaryTextAnalysis()
         clearDictionaryOverlays()
-        imageView.image = nil
+        imageView.prepareForReuse()
         progressView.isHidden = true
 
         let view = MarkdownView(text)
@@ -469,12 +488,12 @@ extension ReaderPageView {
         }
     }
 
-    func setPageImage(_ image: UIImage?, gifData: Data? = nil) {
+    func setPageImage(_ image: UIImage?, animatedData: Data? = nil) {
         imageView.image = image
-        if let gifData {
-            imageView.animate(withGIFData: gifData)
-        }
         fixImageSize()
+        if let animatedData {
+            imageView.animate(withImageData: animatedData)
+        }
         startLiveTextAnalysis()
         scheduleDictionaryTextAnalysis()
     }
@@ -612,7 +631,7 @@ extension ReaderPageView {
         clearCurrentImageCache()
 
         // Clear the current image to show loading state
-        imageView.image = nil
+        imageView.prepareForReuse()
 
         // Reload the image using the original page data
         return await setPage(currentPage, sourceId: sourceId)

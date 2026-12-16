@@ -20,6 +20,16 @@ struct CropBordersProcessor: ImageProcessing {
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
     private let downscale = 0.4
 
+    func process(_ container: ImageContainer, context: ImageProcessingContext) throws -> ImageContainer {
+        if AnimatedImageHelper.isAnimatedContainer(container) {
+            return container
+        }
+        var container = container
+        container.image = process(container.image) ?? container.image
+        container.data = nil
+        return container
+    }
+
     func process(_ image: PlatformImage) -> PlatformImage? {
         guard let cgImage = image.cgImage else { return image }
 

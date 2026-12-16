@@ -6,25 +6,19 @@
 //
 
 import AsyncDisplayKit
-import Gifu
 import VisionKit
 
 class GIFImageNode: ASControlNode {
-    var imageView: GIFImageView?
-    var animatedData: Data?
+    var imageView: AnimatedImageView?
+    var image: UIImage? { storedImage }
+    private var storedImage: UIImage?
+    private var storedAnimatedData: Data?
+    private var renderToken: UInt64 = 0
     var storedInteractions: [UIInteraction] = []
 
     override var contentMode: UIView.ContentMode {
         didSet {
             imageView?.contentMode = contentMode
-        }
-    }
-
-    var image: UIImage? {
-        didSet {
-            Task { @MainActor in
-                imageView?.image = image
-            }
         }
     }
 
@@ -43,45 +37,80 @@ class GIFImageNode: ASControlNode {
         super.init()
 
         setViewBlock { [weak self] in
-            let gifView = GIFImageView()
-            gifView.image = self?.image
-            gifView.isUserInteractionEnabled = true
-            if let contentMode = self?.contentMode {
-                gifView.contentMode = contentMode
-            }
-            if let data = self?.animatedData {
-                gifView.animate(withGIFData: data)
-                self?.animatedData = nil
-            }
-            if let storedInteractions = self?.storedInteractions {
-                storedInteractions.forEach {
-                    gifView.addInteraction($0)
+            MainActor.assumeIsolated {
+                let animatedView = AnimatedImageView()
+                animatedView.image = self?.storedImage
+                animatedView.isUserInteractionEnabled = true
+                if let contentMode = self?.contentMode {
+                    animatedView.contentMode = contentMode
                 }
-                self?.storedInteractions = []
+                if let data = self?.storedAnimatedData {
+                    animatedView.animate(withImageData: data)
+                }
+                if let storedInteractions = self?.storedInteractions {
+                    storedInteractions.forEach {
+                        animatedView.addInteraction($0)
+                    }
+                    self?.storedInteractions = []
+                }
+                self?.imageView = animatedView
+                return animatedView
             }
-            self?.imageView = gifView
-            return gifView
         }
     }
 
-    func animate(withGIFData data: Data) {
-        if let imageView {
-            Task { @MainActor in
-                imageView.animate(withGIFData: data)
+    func setImage(_ image: UIImage?, animatedData: Data? = nil) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                applyImage(image, animatedData: animatedData)
             }
         } else {
-            animatedData = data
+            Task { @MainActor [weak self] in
+                self?.applyImage(image, animatedData: animatedData)
+            }
         }
     }
 
     func reset() {
-        image = nil
-        animatedData = nil
-
-        Task { @MainActor [weak imageView] in
-            imageView?.stopAnimatingGIF()
-            imageView?.image = nil
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                applyReset()
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.applyReset()
+            }
         }
+    }
+
+    @MainActor
+    private func applyImage(_ image: UIImage?, animatedData: Data?) {
+        if
+            storedImage === image,
+            storedAnimatedData == animatedData,
+            let imageView,
+            animatedData == nil || imageView.isAnimatingImage
+        {
+            return
+        }
+
+        storedImage = image
+        storedAnimatedData = animatedData
+        renderToken &+= 1
+
+        guard let imageView else { return }
+        imageView.image = image
+        if let animatedData {
+            imageView.animate(withImageData: animatedData)
+        }
+    }
+
+    @MainActor
+    private func applyReset() {
+        storedImage = nil
+        storedAnimatedData = nil
+        renderToken &+= 1
+        imageView?.prepareForReuse()
     }
 
     @MainActor

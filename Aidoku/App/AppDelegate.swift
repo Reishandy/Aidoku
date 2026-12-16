@@ -849,10 +849,14 @@ extension AppDelegate: ImagePipeline.Delegate {
     nonisolated func imageDecoder(for context: ImageDecodingContext, pipeline: ImagePipeline) -> (any ImageDecoding)? {
         if context.request.userInfo[.processesKey] as? Bool == true {
             // when using a page processor, don't decode data as an image since it may be invalid
-            ImageDecoders.Empty.init()
-        } else {
-            pipeline.configuration.makeImageDecoder(context)
+            return ImageDecoders.Empty.init()
         }
+        guard let decoder = pipeline.configuration.makeImageDecoder(context) else {
+            return nil
+        }
+        return AnimatedImageDecoder.shouldWrap(data: context.data)
+            ? AnimatedImageDecoder(wrapping: decoder)
+            : decoder
     }
 }
 

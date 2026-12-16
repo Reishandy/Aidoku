@@ -27,6 +27,16 @@ struct DownsampleProcessor: ImageProcessing {
         "com.github.Aidoku/Aidoku/downsample?s=\(size)"
     }
 
+    func process(_ container: ImageContainer, context: ImageProcessingContext) throws -> ImageContainer {
+        if AnimatedImageHelper.isAnimatedContainer(container) {
+            return container
+        }
+        var container = container
+        container.image = process(container.image) ?? container.image
+        container.data = nil
+        return container
+    }
+
     func process(_ image: PlatformImage) -> PlatformImage? {
         let scaleHor = size.width / image.size.width
         let scaleVert = size.height / image.size.height

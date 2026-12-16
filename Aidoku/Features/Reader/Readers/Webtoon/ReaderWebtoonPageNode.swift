@@ -7,7 +7,6 @@
 
 import AidokuRunner
 import AsyncDisplayKit
-import Gifu
 import Nuke
 import SwiftUI
 import Vision
@@ -29,11 +28,12 @@ class ReaderWebtoonPageNode: BaseObservingCellNode {
         }
     }
     var text: String?
+    var animatedData: Data?
     var ratio: CGFloat?
 
     private var pageLoadTask: Task<Void, Never>?
     private var imageTask: ImageTask?
-    private var imageProcessingTask: Task<UIImage?, Never>?
+    private var imageProcessingTask: Task<ImageContainer?, Never>?
 
     private var shouldShowLiveTextButton = false
     private var liveTextAnalysisTask: Task<Void, Never>?
@@ -391,9 +391,7 @@ extension ReaderWebtoonPageNode {
             let response = try await imageTask.response
             guard !Task.isCancelled else { return }
             image = response.image
-            if response.container.type == .gif, let data = response.container.data {
-                imageNode.animate(withGIFData: data)
-            }
+            animatedData = AnimatedImageHelper.animatedData(from: response.container)
             if isNodeLoaded {
                 displayPage()
             }
@@ -414,9 +412,7 @@ extension ReaderWebtoonPageNode {
 
                             if let result {
                                 self.image = result.image
-                                if result.type == .gif, let data = result.data {
-                                    self.imageNode.animate(withGIFData: data)
-                                }
+                                self.animatedData = AnimatedImageHelper.animatedData(from: result)
                                 if self.isNodeLoaded {
                                     self.displayPage()
                                 }
@@ -450,6 +446,7 @@ extension ReaderWebtoonPageNode {
         if ImagePipeline.shared.cache.containsCachedImage(for: request) {
             let imageContainer = ImagePipeline.shared.cache.cachedImage(for: request)
             image = imageContainer?.image
+            animatedData = AnimatedImageHelper.animatedData(from: imageContainer)
             if isNodeLoaded {
                 displayPage()
             }
@@ -459,12 +456,20 @@ extension ReaderWebtoonPageNode {
         let downsampleWidth = pageWidth
         let shouldDownsample = UserDefaults.standard.bool(forKey: "Reader.downsampleImages") && downsampleWidth > 0
 
-        let processingTask = Task.detached { () -> UIImage? in
+        let processingTask = Task.detached { () -> ImageContainer? in
             guard
                 let imageData = Data(base64Encoded: base64),
                 var image = UIImage(data: imageData)
             else {
                 return nil
+            }
+
+            if AnimatedImageHelper.isAnimatedImageData(imageData) {
+                return ImageContainer(
+                    image: image,
+                    type: AssetType(imageData),
+                    data: imageData
+                )
             }
 
             if UserDefaults.standard.bool(forKey: "Reader.cropBorders") {
@@ -485,15 +490,16 @@ extension ReaderWebtoonPageNode {
                 }
             }
 
-            return image
+            return ImageContainer(image: image)
         }
         self.imageProcessingTask = processingTask
-        let image = await processingTask.value
+        let container = await processingTask.value
         self.imageProcessingTask = nil
-        guard !Task.isCancelled, let image else { return }
+        guard !Task.isCancelled, let container else { return }
 
-        ImagePipeline.shared.cache.storeCachedImage(ImageContainer(image: image), for: request)
-        self.image = image
+        ImagePipeline.shared.cache.storeCachedImage(container, for: request)
+        self.image = container.image
+        self.animatedData = AnimatedImageHelper.animatedData(from: container)
         if isNodeLoaded {
             displayPage()
         }
@@ -524,7 +530,7 @@ extension ReaderWebtoonPageNode {
 
         if let image {
             progressNode.isHidden = true
-            imageNode.image = image
+            imageNode.setImage(image, animatedData: animatedData)
 
             Task { @MainActor in
                 imageNode.isUserInteractionEnabled = true
@@ -564,6 +570,7 @@ extension ReaderWebtoonPageNode {
     private func clearDisplayedImage() {
         imageNode.reset()
         image = nil
+        animatedData = nil
     }
 
     private func transition() {
